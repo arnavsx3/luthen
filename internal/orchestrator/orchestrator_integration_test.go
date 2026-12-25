@@ -21,8 +21,11 @@ import (
 	"github.com/arnavsx3/luthen/internal/identity"
 	"github.com/arnavsx3/luthen/internal/orders"
 	"github.com/arnavsx3/luthen/internal/profile"
+	"github.com/arnavsx3/luthen/internal/search"
 	"github.com/arnavsx3/luthen/internal/testutil"
 )
+
+var orchestratorTestClockStart = time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC)
 
 type fakeClock struct {
 	mu  sync.Mutex
@@ -32,7 +35,7 @@ type fakeClock struct {
 func newFakeClock() *fakeClock {
 	// A far-future clock keeps the Compose orchestrator's wall-clock worker from
 	// claiming test rows while these tests drive RunOnce directly.
-	return &fakeClock{now: time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC)}
+	return &fakeClock{now: orchestratorTestClockStart}
 }
 
 func (c *fakeClock) Now() time.Time {
@@ -48,35 +51,51 @@ func (c *fakeClock) Advance(d time.Duration) {
 }
 
 type orchestratorTestEnv struct {
-	orchPool       *pgxpool.Pool
-	identityPool   *pgxpool.Pool
-	profilePool    *pgxpool.Pool
-	ordersPool     *pgxpool.Pool
-	identityServer *httptest.Server
-	profileServer  *httptest.Server
-	ordersServer   *httptest.Server
-	clock          *fakeClock
+	orchPool         *pgxpool.Pool
+	identityPool     *pgxpool.Pool
+	profilePool      *pgxpool.Pool
+	ordersPool       *pgxpool.Pool
+	searchSourcePool *pgxpool.Pool
+	searchIndexPool  *pgxpool.Pool
+	identityServer   *httptest.Server
+	profileServer    *httptest.Server
+	ordersServer     *httptest.Server
+	searchServer     *httptest.Server
+	searchService    *search.Service
+	clock            *fakeClock
 }
 
 func newOrchestratorTestEnv(t *testing.T) *orchestratorTestEnv {
 	t.Helper()
-	testClockStart := time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC)
 	env := &orchestratorTestEnv{
-		orchPool:     testutil.OpenPool(t, "ORCHESTRATOR_TEST_DATABASE_URL", "orchestrator"),
-		identityPool: testutil.OpenPool(t, "IDENTITY_TEST_DATABASE_URL", "identity"),
-		profilePool:  testutil.OpenPool(t, "PROFILE_TEST_DATABASE_URL", "profile"),
-		ordersPool:   testutil.OpenPool(t, "ORDERS_TEST_DATABASE_URL", "orders"),
-		clock:        newFakeClock(),
+		orchPool:         testutil.OpenPool(t, "ORCHESTRATOR_TEST_DATABASE_URL", "orchestrator"),
+		identityPool:     testutil.OpenPool(t, "IDENTITY_TEST_DATABASE_URL", "identity"),
+		profilePool:      testutil.OpenPool(t, "PROFILE_TEST_DATABASE_URL", "profile"),
+		ordersPool:       testutil.OpenPool(t, "ORDERS_TEST_DATABASE_URL", "orders"),
+		searchSourcePool: testutil.OpenPool(t, "SEARCH_SOURCE_TEST_DATABASE_URL", "search_source"),
+		searchIndexPool:  testutil.OpenPool(t, "SEARCH_INDEX_TEST_DATABASE_URL", "search_index"),
+		clock:            newFakeClock(),
 	}
 	// Remove rows left by earlier integration runs. Real requests use wall-clock
 	// timestamps and are never this far in the future.
 	if _, err := env.orchPool.Exec(context.Background(),
-		`DELETE FROM deletion_requests WHERE created_at >= $1`, testClockStart); err != nil {
+		`DELETE FROM deletion_requests WHERE created_at >= $1`, orchestratorTestClockStart); err != nil {
 		t.Fatalf("clean prior orchestrator test rows: %v", err)
+	}
+	if _, err := env.searchSourcePool.Exec(context.Background(), `
+		DELETE FROM outbox WHERE created_at >= $1
+	`, orchestratorTestClockStart); err != nil {
+		t.Fatalf("clean prior future-dated search outbox rows: %v", err)
+	}
+	if _, err := env.searchSourcePool.Exec(context.Background(), `
+		UPDATE outbox SET processed_at = now() WHERE processed_at IS NULL
+	`); err != nil {
+		t.Fatalf("retire prior pending search outbox rows: %v", err)
 	}
 	env.identityServer = newIdentityTestServer(t, env.identityPool)
 	env.profileServer = newProfileTestServer(t, env.profilePool)
 	env.ordersServer = newOrdersTestServer(t, env.ordersPool)
+	env.searchService, env.searchServer = newSearchTestServer(t, env.searchSourcePool, env.searchIndexPool)
 	return env
 }
 
@@ -113,12 +132,27 @@ func newOrdersTestServer(t *testing.T, pool *pgxpool.Pool) *httptest.Server {
 	return server
 }
 
+func newSearchTestServer(t *testing.T, sourcePool, indexPool *pgxpool.Pool) (*search.Service, *httptest.Server) {
+	t.Helper()
+	svc := search.NewService(sourcePool, indexPool, testutil.DiscardLogger(),
+		search.WithClock(func() time.Time { return orchestratorTestClockStart }))
+	mux := api.NewMux(testutil.DiscardLogger(), "search",
+		api.DatabaseCheck("search_source", sourcePool, "documents"),
+		api.DatabaseCheck("search_index", indexPool, "documents"),
+	)
+	svc.Register(mux)
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	return svc, server
+}
+
 func (e *orchestratorTestEnv) newOrchestrator(t *testing.T, configure func(*Config)) (*Orchestrator, *httptest.Server) {
 	t.Helper()
 	cfg := Config{
 		IdentityURL: e.identityServer.URL,
 		ProfileURL:  e.profileServer.URL,
 		OrdersURL:   e.ordersServer.URL,
+		SearchURL:   e.searchServer.URL,
 		Clock:       e.clock,
 	}
 	if configure != nil {
@@ -275,6 +309,45 @@ func seedSession(t *testing.T, env *orchestratorTestEnv, userID pgtype.UUID) {
 	}
 }
 
+func seedSearch(t *testing.T, env *orchestratorTestEnv, userID pgtype.UUID) (pgtype.UUID, pgtype.UUID) {
+	t.Helper()
+	doc1 := testutil.MustUUID(t)
+	doc2 := testutil.MustUUID(t)
+	docs := []struct {
+		id    pgtype.UUID
+		title string
+		body  string
+	}{
+		{doc1, "Synthetic search note one", "Synthetic search body one"},
+		{doc2, "Synthetic search note two", "Synthetic search body two"},
+	}
+	for _, doc := range docs {
+		result := mustDoTestJSON(t, env.searchServer.Client(), context.Background(), http.MethodPut,
+			env.searchServer.URL+"/v1/users/"+userID.String()+"/documents/"+doc.id.String(), nil,
+			map[string]string{"title": doc.title, "body": doc.body})
+		if result.Status != http.StatusOK {
+			t.Fatalf("seed search document status = %d, want 200; body=%s", result.Status, result.Body)
+		}
+	}
+	drainSearchOutbox(t, env, context.Background())
+	return doc1, doc2
+}
+
+func drainSearchOutbox(t *testing.T, env *orchestratorTestEnv, ctx context.Context) int {
+	t.Helper()
+	processed := 0
+	for {
+		didWork, err := env.searchService.ProcessOnce(ctx)
+		if err != nil {
+			t.Fatalf("drain search outbox: %v", err)
+		}
+		if !didWork {
+			return processed
+		}
+		processed++
+	}
+}
+
 func createTestRequest(t *testing.T, client *http.Client, ctx context.Context, baseURL, key string, userID pgtype.UUID) createResponse {
 	t.Helper()
 	result := mustDoTestJSON(t, client, ctx, http.MethodPost, baseURL+"/v1/deletion-requests",
@@ -305,6 +378,7 @@ func TestOrchestratorRequestLifecycleAndIdempotency(t *testing.T) {
 	seedProfile(t, env, userID)
 	seedSession(t, env, userID)
 	seedOrders(t, env, userID)
+	searchDoc1, _ := seedSearch(t, env, userID)
 
 	created := createTestRequest(t, server.Client(), ctx, server.URL, key, userID)
 
@@ -354,8 +428,8 @@ func TestOrchestratorRequestLifecycleAndIdempotency(t *testing.T) {
 		status.LastError != nil || status.EvidenceAvailable {
 		t.Fatalf("initial status = %+v", status)
 	}
-	if len(status.Steps) != 5 {
-		t.Fatalf("initial steps = %+v, want 5 steps", status.Steps)
+	if len(status.Steps) != 7 {
+		t.Fatalf("initial steps = %+v, want 7 steps", status.Steps)
 	}
 	wantSteps := []struct {
 		name     string
@@ -364,8 +438,10 @@ func TestOrchestratorRequestLifecycleAndIdempotency(t *testing.T) {
 		{"tombstone_identity", 1},
 		{"fence_profile", 2},
 		{"fence_orders", 3},
+		{"fence_search", 4},
 		{"delete_profile", 5},
 		{"anonymize_orders", 6},
+		{"evict_search", 7},
 	}
 	for i, want := range wantSteps {
 		step := status.Steps[i]
@@ -502,18 +578,62 @@ func TestOrchestratorRequestLifecycleAndIdempotency(t *testing.T) {
 	}
 	status = getTestStatus(t, server.Client(), ctx, server.URL, created.RequestID.String())
 	if status.Status != RequestRunning || status.Steps[2].Status != StepDone ||
-		status.Steps[3].Status != StepPending || status.Steps[4].Status != StepPending {
+		status.Steps[3].Status != StepPending || status.Steps[4].Status != StepPending ||
+		status.Steps[5].Status != StepPending || status.Steps[6].Status != StepPending {
 		t.Fatalf("status after orders fence = %+v", status)
 	}
 
-	// Step 4: Profile hard delete; orders must wait for the later position.
+	// Step 4: Search fence; post-fence document writes are rejected and source
+	// and derived documents remain until evict_search.
 	didWork, err = orch.RunOnce(ctx)
 	if err != nil || !didWork {
 		t.Fatalf("RunOnce step 4 = (%t, %v), want (true, nil)", didWork, err)
 	}
+	var searchFenceStatus string
+	var searchFenceEpoch int64
+	if err := env.searchSourcePool.QueryRow(ctx, `
+		SELECT status, epoch FROM user_fence WHERE user_id = $1
+	`, userID).Scan(&searchFenceStatus, &searchFenceEpoch); err != nil {
+		t.Fatalf("read search fence: %v", err)
+	}
+	if searchFenceStatus != "fenced" || searchFenceEpoch != 1 {
+		t.Fatalf("search fence = (%q, %d), want (fenced, 1)", searchFenceStatus, searchFenceEpoch)
+	}
+	postFenceDoc := mustDoTestJSON(t, env.searchServer.Client(), ctx, http.MethodPut,
+		env.searchServer.URL+"/v1/users/"+userID.String()+"/documents/"+searchDoc1.String(), nil,
+		map[string]string{"title": "Blocked", "body": "Blocked"})
+	if postFenceDoc.Status != http.StatusConflict {
+		t.Fatalf("post-fence search write status = %d, want 409; body=%s", postFenceDoc.Status, postFenceDoc.Body)
+	}
+	var searchSourceDocs, searchDerivedDocs int64
+	if err := env.searchSourcePool.QueryRow(ctx, `
+		SELECT count(*) FROM documents WHERE user_id = $1
+	`, userID).Scan(&searchSourceDocs); err != nil {
+		t.Fatalf("count source documents after fence: %v", err)
+	}
+	if err := env.searchIndexPool.QueryRow(ctx, `
+		SELECT count(*) FROM documents WHERE user_id = $1
+	`, userID).Scan(&searchDerivedDocs); err != nil {
+		t.Fatalf("count derived documents after fence: %v", err)
+	}
+	if searchSourceDocs != 2 || searchDerivedDocs != 2 {
+		t.Fatalf("after search fence: source=%d derived=%d, want 2 and 2", searchSourceDocs, searchDerivedDocs)
+	}
 	status = getTestStatus(t, server.Client(), ctx, server.URL, created.RequestID.String())
 	if status.Status != RequestRunning || status.Steps[3].Status != StepDone ||
-		status.Steps[4].Status != StepPending {
+		status.Steps[4].Status != StepPending || status.Steps[5].Status != StepPending ||
+		status.Steps[6].Status != StepPending {
+		t.Fatalf("status after search fence = %+v", status)
+	}
+
+	// Step 5: Profile hard delete; orders/search erase must wait for later positions.
+	didWork, err = orch.RunOnce(ctx)
+	if err != nil || !didWork {
+		t.Fatalf("RunOnce step 5 = (%t, %v), want (true, nil)", didWork, err)
+	}
+	status = getTestStatus(t, server.Client(), ctx, server.URL, created.RequestID.String())
+	if status.Status != RequestRunning || status.Steps[4].Status != StepDone ||
+		status.Steps[5].Status != StepPending || status.Steps[6].Status != StepPending {
 		t.Fatalf("status after profile delete = %+v", status)
 	}
 	var preAnonymizeEmail string
@@ -526,15 +646,15 @@ func TestOrchestratorRequestLifecycleAndIdempotency(t *testing.T) {
 		t.Fatalf("customer PII changed before anonymize_orders step: %q", preAnonymizeEmail)
 	}
 
-	// Step 5: Orders anonymize completes the request.
+	// Step 6: Orders anonymize; Search evict is still pending.
 	didWork, err = orch.RunOnce(ctx)
 	if err != nil || !didWork {
-		t.Fatalf("RunOnce step 5 = (%t, %v), want (true, nil)", didWork, err)
+		t.Fatalf("RunOnce step 6 = (%t, %v), want (true, nil)", didWork, err)
 	}
 	status = getTestStatus(t, server.Client(), ctx, server.URL, created.RequestID.String())
-	if status.Status != RequestCompleted || status.CompletedAt == nil || status.LastError != nil ||
-		status.EvidenceAvailable || status.TombstoneEpoch == nil || *status.TombstoneEpoch != 1 {
-		t.Fatalf("completed status = %+v", status)
+	if status.Status != RequestRunning || status.Steps[5].Status != StepDone ||
+		status.Steps[6].Status != StepPending {
+		t.Fatalf("status after orders anonymize = %+v", status)
 	}
 	var retainedOrders, residualOrderPII int64
 	if err := env.ordersPool.QueryRow(ctx, `
@@ -572,6 +692,84 @@ func TestOrchestratorRequestLifecycleAndIdempotency(t *testing.T) {
 		ordersAttestationBody.BrokenReferences != 0 {
 		t.Fatalf("orders attestation = %+v, want residual 0 retained 1 broken 0", ordersAttestationBody)
 	}
+
+	// Step 7: Search evict deletes source documents and enqueues one evict
+	// event, completing the request; the worker then converges the index.
+	didWork, err = orch.RunOnce(ctx)
+	if err != nil || !didWork {
+		t.Fatalf("RunOnce step 7 = (%t, %v), want (true, nil)", didWork, err)
+	}
+	status = getTestStatus(t, server.Client(), ctx, server.URL, created.RequestID.String())
+	if status.Status != RequestCompleted || status.CompletedAt == nil || status.LastError != nil ||
+		status.EvidenceAvailable || status.TombstoneEpoch == nil || *status.TombstoneEpoch != 1 {
+		t.Fatalf("completed status = %+v", status)
+	}
+	if err := env.searchSourcePool.QueryRow(ctx, `
+		SELECT count(*) FROM documents WHERE user_id = $1
+	`, userID).Scan(&searchSourceDocs); err != nil {
+		t.Fatalf("count source documents after evict: %v", err)
+	}
+	if searchSourceDocs != 0 {
+		t.Fatalf("source documents after evict_search = %d, want 0", searchSourceDocs)
+	}
+	var pendingEvicts int64
+	if err := env.searchSourcePool.QueryRow(ctx, `
+		SELECT count(*) FROM outbox
+		WHERE user_id = $1 AND op = 'evict' AND epoch = 1 AND processed_at IS NULL
+	`, userID).Scan(&pendingEvicts); err != nil {
+		t.Fatalf("count pending evict events: %v", err)
+	}
+	if pendingEvicts != 1 {
+		t.Fatalf("pending evict events = %d, want 1", pendingEvicts)
+	}
+	if processed := drainSearchOutbox(t, env, ctx); processed != 1 {
+		t.Fatalf("drained %d search events, want 1 evict", processed)
+	}
+	if err := env.searchIndexPool.QueryRow(ctx, `
+		SELECT count(*) FROM documents WHERE user_id = $1
+	`, userID).Scan(&searchDerivedDocs); err != nil {
+		t.Fatalf("count derived documents after worker: %v", err)
+	}
+	if searchDerivedDocs != 0 {
+		t.Fatalf("derived documents after evict worker = %d, want 0", searchDerivedDocs)
+	}
+	var derivedFenceStatus string
+	var derivedFenceEpoch int64
+	if err := env.searchIndexPool.QueryRow(ctx, `
+		SELECT status, epoch FROM derived_user_fence WHERE user_id = $1
+	`, userID).Scan(&derivedFenceStatus, &derivedFenceEpoch); err != nil {
+		t.Fatalf("read derived fence after evict: %v", err)
+	}
+	if derivedFenceStatus != "fenced" || derivedFenceEpoch != 1 {
+		t.Fatalf("derived fence after evict = (%q, %d), want (fenced, 1)", derivedFenceStatus, derivedFenceEpoch)
+	}
+	searchAttestation := mustDoTestJSON(t, env.searchServer.Client(), ctx, http.MethodGet,
+		env.searchServer.URL+"/internal/v1/users/"+userID.String()+"/attestation", nil, nil)
+	if searchAttestation.Status != http.StatusOK {
+		t.Fatalf("search attestation status = %d, want 200; body=%s", searchAttestation.Status, searchAttestation.Body)
+	}
+	var searchAttestationBody struct {
+		Service             string `json:"service"`
+		ResidualPII         int64  `json:"residual_pii"`
+		SourceResidualDocs  int64  `json:"source_residual_docs"`
+		DerivedResidualDocs int64  `json:"derived_residual_docs"`
+		OutboxPending       int64  `json:"outbox_pending"`
+		IndexLagMS          int64  `json:"index_lag_ms"`
+		CheckedAt           string `json:"checked_at"`
+	}
+	if err := json.Unmarshal(searchAttestation.Body, &searchAttestationBody); err != nil {
+		t.Fatalf("decode search attestation: %v", err)
+	}
+	if searchAttestationBody.Service != "search" ||
+		searchAttestationBody.ResidualPII != 0 ||
+		searchAttestationBody.SourceResidualDocs != 0 ||
+		searchAttestationBody.DerivedResidualDocs != 0 ||
+		searchAttestationBody.OutboxPending != 0 ||
+		searchAttestationBody.IndexLagMS != 0 ||
+		searchAttestationBody.CheckedAt == "" {
+		t.Fatalf("search attestation = %+v, want all zero with checked_at", searchAttestationBody)
+	}
+
 	for i, step := range status.Steps {
 		if step.Status != StepDone || step.Attempts != 1 || step.LastError != nil {
 			t.Fatalf("completed step %d = %+v", i, step)
