@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgtype"
+
 	"github.com/arnavsx3/luthen/internal/testutil"
 )
 
@@ -254,5 +256,167 @@ func TestOrchestratorMaxAttemptsTerminalFailure(t *testing.T) {
 	}
 	if tombstones != 0 {
 		t.Fatalf("tombstones after failed attempts = %d, want 0", tombstones)
+	}
+}
+
+func TestOrchestratorLeaseExpiryResumesWithoutDuplicateEffects(t *testing.T) {
+	env := newOrchestratorTestEnv(t)
+	effectReached := make(chan struct{})
+	release := make(chan struct{})
+	var effectOnce sync.Once
+	var releaseOnce sync.Once
+	releaseEffect := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
+	t.Cleanup(releaseEffect)
+
+	orchA, serverA := env.newOrchestrator(t, func(cfg *Config) {
+		cfg.LeaseDuration = 30 * time.Second
+		cfg.Hooks.AfterStepEffect = func(ctx context.Context, req Request, stepName string) {
+			if stepName != "tombstone_identity" {
+				return
+			}
+			effectOnce.Do(func() { close(effectReached) })
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	userID := testutil.MustUUID(t)
+	seedProfile(t, env, userID)
+	seedSession(t, env, userID)
+	created := createTestRequest(t, serverA.Client(), ctx, serverA.URL,
+		"lease-"+testutil.MustUUID(t).String(), userID)
+	t0 := env.clock.Now()
+
+	type runResult struct {
+		didWork bool
+		err     error
+	}
+	resultA := make(chan runResult, 1)
+	go func() {
+		didWork, err := orchA.RunOnce(context.Background())
+		resultA <- runResult{didWork: didWork, err: err}
+	}()
+
+	select {
+	case <-effectReached:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for first worker to pause after tombstone effect")
+	}
+
+	var stepStatus string
+	var attempts int
+	var leaseUntil pgtype.Timestamptz
+	if err := env.orchPool.QueryRow(ctx, `
+		SELECT status, attempts, lease_until
+		FROM deletion_steps
+		WHERE request_id = $1 AND step_name = 'tombstone_identity'
+	`, created.RequestID).Scan(&stepStatus, &attempts, &leaseUntil); err != nil {
+		t.Fatalf("read in-flight step: %v", err)
+	}
+	if stepStatus != StepRunning || attempts != 1 || !leaseUntil.Valid ||
+		!leaseUntil.Time.Equal(t0.Add(30*time.Second)) {
+		t.Fatalf("in-flight step = (%s, %d, %v), want running attempt 1 lease %s",
+			stepStatus, attempts, leaseUntil, t0.Add(30*time.Second))
+	}
+	var tombstones int64
+	if err := env.identityPool.QueryRow(ctx, `
+		SELECT count(*) FROM tombstones WHERE user_id = $1
+	`, userID).Scan(&tombstones); err != nil {
+		t.Fatalf("count tombstones after effect: %v", err)
+	}
+	if tombstones != 1 {
+		t.Fatalf("tombstones after paused effect = %d, want 1", tombstones)
+	}
+
+	// Expire the lease and start a second worker sharing the same durable state.
+	env.clock.Advance(31 * time.Second)
+	orchB, _ := env.newOrchestrator(t, nil)
+	didWork, err := orchB.RunOnce(ctx)
+	if err != nil || !didWork {
+		t.Fatalf("second worker reclaim = (%t, %v), want (true, nil)", didWork, err)
+	}
+	if err := env.identityPool.QueryRow(ctx, `
+		SELECT count(*) FROM tombstones WHERE user_id = $1
+	`, userID).Scan(&tombstones); err != nil {
+		t.Fatalf("count tombstones after retry: %v", err)
+	}
+	if tombstones != 1 {
+		t.Fatalf("tombstones after retry = %d, want 1 (idempotent tombstone)", tombstones)
+	}
+	for i := 0; i < 2; i++ {
+		didWork, err = orchB.RunOnce(ctx)
+		if err != nil || !didWork {
+			t.Fatalf("second worker remaining step %d = (%t, %v), want (true, nil)", i, didWork, err)
+		}
+	}
+
+	completed := getTestStatus(t, serverA.Client(), ctx, serverA.URL, created.RequestID.String())
+	if completed.Status != RequestCompleted || completed.TombstoneEpoch == nil ||
+		*completed.TombstoneEpoch != 1 || completed.CompletedAt == nil {
+		t.Fatalf("completed status = %+v", completed)
+	}
+	if completed.Steps[0].Status != StepDone || completed.Steps[0].Attempts != 2 ||
+		completed.Steps[1].Status != StepDone || completed.Steps[1].Attempts != 1 ||
+		completed.Steps[2].Status != StepDone || completed.Steps[2].Attempts != 1 {
+		t.Fatalf("completed steps = %+v, want attempts [2,1,1]", completed.Steps)
+	}
+
+	var profileRows int64
+	if err := env.profilePool.QueryRow(ctx, `
+		SELECT count(*) FROM profiles WHERE user_id = $1
+	`, userID).Scan(&profileRows); err != nil {
+		t.Fatalf("count profiles: %v", err)
+	}
+	if profileRows != 0 {
+		t.Fatalf("profile rows after erase = %d, want 0", profileRows)
+	}
+	var activeSessions int64
+	if err := env.identityPool.QueryRow(ctx, `
+		SELECT count(*) FROM sessions WHERE user_id = $1 AND revoked_at IS NULL
+	`, userID).Scan(&activeSessions); err != nil {
+		t.Fatalf("count active sessions: %v", err)
+	}
+	if activeSessions != 0 {
+		t.Fatalf("active sessions = %d, want 0", activeSessions)
+	}
+
+	// Release the stale first worker. Its completion update must lose to the
+	// newer attempt and must not duplicate or alter any effect.
+	releaseEffect()
+	select {
+	case res := <-resultA:
+		if res.err != nil || !res.didWork {
+			t.Fatalf("stale worker result = (%t, %v), want (true, nil)", res.didWork, res.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for stale worker to finish")
+	}
+
+	after := getTestStatus(t, serverA.Client(), ctx, serverA.URL, created.RequestID.String())
+	if after.Status != RequestCompleted || after.CompletedAt == nil ||
+		after.Steps[0].Status != StepDone || after.Steps[0].Attempts != 2 ||
+		after.Steps[1].Attempts != 1 || after.Steps[2].Attempts != 1 {
+		t.Fatalf("status after stale worker released = %+v", after)
+	}
+	if err := env.identityPool.QueryRow(ctx, `
+		SELECT count(*) FROM tombstones WHERE user_id = $1
+	`, userID).Scan(&tombstones); err != nil {
+		t.Fatalf("count tombstones after stale release: %v", err)
+	}
+	if tombstones != 1 {
+		t.Fatalf("tombstones after stale release = %d, want 1", tombstones)
+	}
+	if err := env.profilePool.QueryRow(ctx, `
+		SELECT count(*) FROM profiles WHERE user_id = $1
+	`, userID).Scan(&profileRows); err != nil {
+		t.Fatalf("count profiles after stale release: %v", err)
+	}
+	if profileRows != 0 {
+		t.Fatalf("profile rows after stale release = %d, want 0", profileRows)
 	}
 }
