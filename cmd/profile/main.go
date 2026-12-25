@@ -12,6 +12,7 @@ import (
 
 	"github.com/arnavsx3/luthen/internal/api"
 	"github.com/arnavsx3/luthen/internal/config"
+	"github.com/arnavsx3/luthen/internal/profile"
 )
 
 func main() {
@@ -39,5 +40,6 @@ func run(logger *slog.Logger) error {
 	mux := api.NewMux(logger, "profile",
 		api.DatabaseCheck("profile", pool, "profiles"),
 	)
+	profile.NewService(pool, logger).Register(mux)
 	return api.Run(ctx, logger, config.ListenAddr("8082"), mux)
 }
