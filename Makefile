@@ -29,6 +29,8 @@ test:
 IDENTITY_TEST_DATABASE_URL ?= postgres://identity_app:luthen_identity_dev@127.0.0.1:5432/identity?sslmode=disable
 PROFILE_TEST_DATABASE_URL ?= postgres://profile_app:luthen_profile_dev@127.0.0.1:5432/profile?sslmode=disable
 ORDERS_TEST_DATABASE_URL ?= postgres://orders_app:luthen_orders_dev@127.0.0.1:5432/orders?sslmode=disable
+SEARCH_SOURCE_TEST_DATABASE_URL ?= postgres://search_source_app:luthen_search_source_dev@127.0.0.1:5432/search_source?sslmode=disable
+SEARCH_INDEX_TEST_DATABASE_URL ?= postgres://search_index_app:luthen_search_index_dev@127.0.0.1:5432/search_index?sslmode=disable
 ORCHESTRATOR_TEST_DATABASE_URL ?= postgres://orchestrator_app:luthen_orchestrator_dev@127.0.0.1:5432/orchestrator?sslmode=disable
 
 integration:
@@ -36,6 +38,8 @@ integration:
 	IDENTITY_TEST_DATABASE_URL='$(IDENTITY_TEST_DATABASE_URL)' \
 	PROFILE_TEST_DATABASE_URL='$(PROFILE_TEST_DATABASE_URL)' \
 	ORDERS_TEST_DATABASE_URL='$(ORDERS_TEST_DATABASE_URL)' \
+	SEARCH_SOURCE_TEST_DATABASE_URL='$(SEARCH_SOURCE_TEST_DATABASE_URL)' \
+	SEARCH_INDEX_TEST_DATABASE_URL='$(SEARCH_INDEX_TEST_DATABASE_URL)' \
 	ORCHESTRATOR_TEST_DATABASE_URL='$(ORCHESTRATOR_TEST_DATABASE_URL)' \
 	go test -p 1 -tags=integration ./...
 
