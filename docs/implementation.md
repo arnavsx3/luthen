@@ -1,7 +1,6 @@
 # Implementation guide
 
-**Status:** design accepted; **M0 complete** (scaffold, local topology, migrations, health,
-and seed). M1 is next.
+**Status:** design accepted; **M1 complete** (fence protocol, Identity, Profile). M2 is next.
 **Audience:** whoever is building the next milestone.
 **Read first:** [Architecture](architecture.md) and [AGENTS.md](../AGENTS.md). The ADRs are
 linked throughout.
@@ -869,7 +868,7 @@ from a clean volume; `make seed` is rerunnable; `make test` passes.
 
 **Acceptance command:** `docker compose down -v && make up && make health && make migrate && make seed && make seed && make test && go vet ./...`
 
-### M1 — Identity, fence helper, Profile
+### M1 — Identity, fence helper, Profile (complete)
 
 **ADR:** [002](adr/002-write-fencing.md) · **Depends on:** M0
 
