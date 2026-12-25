@@ -12,6 +12,7 @@ import (
 
 	"github.com/arnavsx3/luthen/internal/api"
 	"github.com/arnavsx3/luthen/internal/config"
+	"github.com/arnavsx3/luthen/internal/orders"
 )
 
 func main() {
@@ -36,8 +37,10 @@ func run(logger *slog.Logger) error {
 	}
 	defer pool.Close()
 
+	svc := orders.NewService(pool, logger)
 	mux := api.NewMux(logger, "orders",
-		api.DatabaseCheck("orders", pool, "orders"),
+		api.DatabaseCheck("orders", pool, "customers"),
 	)
+	svc.Register(mux)
 	return api.Run(ctx, logger, config.ListenAddr("8083"), mux)
 }
