@@ -150,7 +150,13 @@ a one-shot dependency before app services (so a clean `make up` is ready); `make
 reruns the same service idempotently; migrate uses per-database DSN env vars; `/readyz`
 performs the schema-table check.
 
-Verified 2026-12-25 from a clean volume:
+Clean-volume acceptance command (wipes local Compose volumes):
+
+```bash
+docker compose down -v && make up && make health && make migrate && make seed && make seed && make test && go vet ./...
+```
+
+Verified 2026-12-25; step-by-step:
 
 ```text
 make up        # build image, start Postgres, run migrate, start 7 services

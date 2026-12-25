@@ -867,6 +867,8 @@ written; read the listed one before coding.
 **Acceptance:** `make up` starts all services; `make health` green; `make migrate` works
 from a clean volume; `make seed` is rerunnable; `make test` passes.
 
+**Acceptance command:** `docker compose down -v && make up && make health && make migrate && make seed && make seed && make test && go vet ./...`
+
 ### M1 — Identity, fence helper, Profile
 
 **ADR:** [002](adr/002-write-fencing.md) · **Depends on:** M0
