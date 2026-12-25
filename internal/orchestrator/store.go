@@ -322,3 +322,214 @@ func (s *Store) SetTombstoneEpoch(ctx context.Context, requestID pgtype.UUID, ep
 	}
 	return errors.New("set tombstone epoch: update did not apply")
 }
+
+// ClaimNextStep claims the oldest runnable step, or an expired running step,
+// with a lease. A step is runnable only when every lower-position step is done.
+func (s *Store) ClaimNextStep(ctx context.Context, now time.Time, leaseDuration time.Duration) (ClaimedStep, bool, error) {
+	tx, err := s.begin(ctx)
+	if err != nil {
+		return ClaimedStep{}, false, fmt.Errorf("begin step claim: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	var claim ClaimedStep
+	var epoch pgtype.Int8
+	var leaseUntil pgtype.Timestamptz
+	err = tx.QueryRow(ctx, `
+		WITH candidate AS (
+			SELECT s.request_id, s.step_name
+			FROM deletion_steps s
+			JOIN deletion_requests r ON r.request_id = s.request_id
+			WHERE r.status IN ('pending', 'running')
+			  AND (
+			    (s.status = 'pending' AND s.next_attempt_at <= $1)
+			    OR (s.status = 'running' AND s.lease_until < $1)
+			  )
+			  AND NOT EXISTS (
+			    SELECT 1
+			    FROM deletion_steps prev
+			    WHERE prev.request_id = s.request_id
+			      AND prev.position < s.position
+			      AND prev.status <> 'done'
+			  )
+			ORDER BY r.created_at, r.request_id, s.position
+			LIMIT 1
+			FOR UPDATE OF s SKIP LOCKED
+		)
+		UPDATE deletion_steps s
+		SET status = 'running',
+		    attempts = s.attempts + 1,
+		    lease_until = $2,
+		    last_error = NULL,
+		    started_at = COALESCE(s.started_at, $1)
+		FROM candidate c
+		JOIN deletion_requests r ON r.request_id = c.request_id
+		WHERE s.request_id = c.request_id
+		  AND s.step_name = c.step_name
+		RETURNING s.request_id, s.step_name, s.position, s.attempts, s.lease_until,
+		          r.user_id, r.idempotency_key, r.tombstone_epoch
+	`, now, now.Add(leaseDuration)).Scan(
+		&claim.RequestID, &claim.StepName, &claim.Position, &claim.Attempts, &leaseUntil,
+		&claim.UserID, &claim.IdempotencyKey, &epoch,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ClaimedStep{}, false, nil
+	}
+	if err != nil {
+		return ClaimedStep{}, false, fmt.Errorf("claim next step: %w", err)
+	}
+	claim.TombstoneEpoch = int64Ptr(epoch)
+	if leaseUntil.Valid {
+		claim.LeaseUntil = leaseUntil.Time.UTC()
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE deletion_requests
+		SET status = 'running', updated_at = $2
+		WHERE request_id = $1 AND status = 'pending'
+	`, claim.RequestID, now); err != nil {
+		return ClaimedStep{}, false, fmt.Errorf("mark request running: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return ClaimedStep{}, false, fmt.Errorf("commit step claim: %w", err)
+	}
+	return claim, true, nil
+}
+
+// MarkStepDone completes the claimed attempt and completes the request when
+// every step is done, in one transaction.
+func (s *Store) MarkStepDone(ctx context.Context, claim ClaimedStep, now time.Time) (completed bool, err error) {
+	tx, err := s.begin(ctx)
+	if err != nil {
+		return false, fmt.Errorf("begin step done: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	tag, err := tx.Exec(ctx, `
+		UPDATE deletion_steps
+		SET status = 'done',
+		    lease_until = NULL,
+		    last_error = NULL,
+		    finished_at = $4
+		WHERE request_id = $1
+		  AND step_name = $2
+		  AND status = 'running'
+		  AND attempts = $3
+	`, claim.RequestID, claim.StepName, claim.Attempts, now)
+	if err != nil {
+		return false, fmt.Errorf("mark step done: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return false, ErrStepClaimLost
+	}
+
+	tag, err = tx.Exec(ctx, `
+		UPDATE deletion_requests
+		SET status = 'completed',
+		    completed_at = $2,
+		    updated_at = $2,
+		    last_error = NULL
+		WHERE request_id = $1
+		  AND status IN ('pending', 'running')
+		  AND NOT EXISTS (
+		    SELECT 1 FROM deletion_steps
+		    WHERE request_id = $1 AND status <> 'done'
+		  )
+	`, claim.RequestID, now)
+	if err != nil {
+		return false, fmt.Errorf("complete deletion request: %w", err)
+	}
+	completed = tag.RowsAffected() == 1
+	if !completed {
+		if _, err := tx.Exec(ctx, `
+			UPDATE deletion_requests
+			SET updated_at = $2, last_error = NULL
+			WHERE request_id = $1 AND status IN ('pending', 'running')
+		`, claim.RequestID, now); err != nil {
+			return false, fmt.Errorf("update request timestamp: %w", err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, fmt.Errorf("commit step done: %w", err)
+	}
+	return completed, nil
+}
+
+// RetryStep returns the claimed step to pending with backoff and records the
+// safe error message on the step and request.
+func (s *Store) RetryStep(ctx context.Context, claim ClaimedStep, now, nextAttemptAt time.Time, message string) error {
+	tx, err := s.begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin step retry: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	tag, err := tx.Exec(ctx, `
+		UPDATE deletion_steps
+		SET status = 'pending',
+		    lease_until = NULL,
+		    next_attempt_at = $4,
+		    last_error = $5
+		WHERE request_id = $1
+		  AND step_name = $2
+		  AND status = 'running'
+		  AND attempts = $3
+	`, claim.RequestID, claim.StepName, claim.Attempts, nextAttemptAt, message)
+	if err != nil {
+		return fmt.Errorf("retry step: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrStepClaimLost
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE deletion_requests
+		SET last_error = $2, updated_at = $3
+		WHERE request_id = $1 AND status IN ('pending', 'running')
+	`, claim.RequestID, message, now); err != nil {
+		return fmt.Errorf("record request retry error: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit step retry: %w", err)
+	}
+	return nil
+}
+
+// FailStep marks the claimed step and the request failed with a safe message.
+func (s *Store) FailStep(ctx context.Context, claim ClaimedStep, now time.Time, message string) error {
+	tx, err := s.begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin step failure: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	tag, err := tx.Exec(ctx, `
+		UPDATE deletion_steps
+		SET status = 'failed',
+		    lease_until = NULL,
+		    last_error = $4,
+		    finished_at = $5
+		WHERE request_id = $1
+		  AND step_name = $2
+		  AND status = 'running'
+		  AND attempts = $3
+	`, claim.RequestID, claim.StepName, claim.Attempts, message, now)
+	if err != nil {
+		return fmt.Errorf("fail step: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrStepClaimLost
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE deletion_requests
+		SET status = 'failed',
+		    last_error = $2,
+		    updated_at = $3
+		WHERE request_id = $1 AND status IN ('pending', 'running')
+	`, claim.RequestID, message, now); err != nil {
+		return fmt.Errorf("fail deletion request: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit step failure: %w", err)
+	}
+	return nil
+}
