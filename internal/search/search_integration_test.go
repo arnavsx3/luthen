@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -730,5 +731,269 @@ func TestSearchStaleUpsertPausedThenEvictIsDropped(t *testing.T) {
 	if final.ResidualPII != 0 || final.SourceResidualDocs != 0 ||
 		final.DerivedResidualDocs != 0 || final.OutboxPending != 0 {
 		t.Fatalf("final attestation = %+v, want all zero", final)
+	}
+}
+
+func TestSearchDelayedStaleUpsertAfterEvictionDoesNotResurrect(t *testing.T) {
+	sourcePool, indexPool := openSearchTestPools(t)
+	svc, server := newSearchTestService(t, sourcePool, indexPool, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	userID := testutil.MustUUID(t)
+	requestID := testutil.MustUUID(t)
+	docID := testutil.MustUUID(t)
+
+	putSearchDocument(t, server.Client(), server.URL, userID, docID,
+		"Synthetic Note", "Synthetic body")
+	drainSearchOutbox(t, svc, ctx)
+	installSearchFence(t, server.Client(), server.URL, userID, requestID, 1)
+	eraseSearchUser(t, server.Client(), server.URL, userID, requestID, 1)
+	drainSearchOutbox(t, svc, ctx)
+
+	// Simulate an old pre-fence source document + upsert event delivered after
+	// eviction (the service's write path is fenced; this drives the worker path
+	// that must drop stale out-of-order events in the index DB).
+	if _, err := sourcePool.Exec(ctx, `
+		INSERT INTO documents (user_id, doc_id, title, body, version, updated_at)
+		VALUES ($1, $2, 'Delayed stale title', 'Delayed stale body', 1, now())
+	`, userID, docID); err != nil {
+		t.Fatalf("insert stale source document fixture: %v", err)
+	}
+	if _, err := sourcePool.Exec(ctx, `
+		INSERT INTO outbox (user_id, doc_id, op, epoch)
+		VALUES ($1, $2, 'upsert', 0)
+	`, userID, docID); err != nil {
+		t.Fatalf("insert stale outbox event fixture: %v", err)
+	}
+	if processed := drainSearchOutbox(t, svc, ctx); processed != 1 {
+		t.Fatalf("drained %d stale events, want 1", processed)
+	}
+	var docs int64
+	if err := indexPool.QueryRow(ctx, `
+		SELECT count(*) FROM documents WHERE user_id = $1
+	`, userID).Scan(&docs); err != nil {
+		t.Fatalf("count derived docs after stale event: %v", err)
+	}
+	if docs != 0 {
+		t.Fatalf("delayed stale upsert resurrected %d derived docs", docs)
+	}
+	var pending int64
+	if err := sourcePool.QueryRow(ctx, `
+		SELECT count(*) FROM outbox WHERE user_id = $1 AND processed_at IS NULL
+	`, userID).Scan(&pending); err != nil {
+		t.Fatalf("count pending outbox after stale event: %v", err)
+	}
+	if pending != 0 {
+		t.Fatalf("pending outbox events after stale event = %d, want 0", pending)
+	}
+
+	// Calling the index upsert handler directly with an old epoch is also dropped.
+	applied, err := svc.ApplyUpsert(ctx, IndexUpsertInput{
+		UserID:    userID,
+		DocID:     docID,
+		Title:     "Direct stale title",
+		Body:      "Direct stale body",
+		Version:   5,
+		UpdatedAt: time.Now().UTC(),
+		Epoch:     0,
+	})
+	if err != nil {
+		t.Fatalf("ApplyUpsert stale: %v", err)
+	}
+	if applied {
+		t.Fatal("ApplyUpsert applied stale event after eviction")
+	}
+	if err := indexPool.QueryRow(ctx, `
+		SELECT count(*) FROM documents WHERE user_id = $1
+	`, userID).Scan(&docs); err != nil {
+		t.Fatalf("count derived docs after direct stale upsert: %v", err)
+	}
+	if docs != 0 {
+		t.Fatalf("direct stale upsert wrote %d derived docs", docs)
+	}
+}
+
+func TestSearchIndexUpsertVersionGuard(t *testing.T) {
+	sourcePool, indexPool := openSearchTestPools(t)
+	svc, _ := newSearchTestService(t, sourcePool, indexPool, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	userID := testutil.MustUUID(t)
+	docID := testutil.MustUUID(t)
+	now := time.Now().UTC()
+
+	applied, err := svc.ApplyUpsert(ctx, IndexUpsertInput{
+		UserID: userID, DocID: docID, Title: "Version Two", Body: "Body two",
+		Version: 2, UpdatedAt: now, Epoch: 0,
+	})
+	if err != nil || !applied {
+		t.Fatalf("ApplyUpsert v2 = (%t, %v), want (true, nil)", applied, err)
+	}
+	applied, err = svc.ApplyUpsert(ctx, IndexUpsertInput{
+		UserID: userID, DocID: docID, Title: "Version One", Body: "Body one",
+		Version: 1, UpdatedAt: now, Epoch: 0,
+	})
+	if err != nil || applied {
+		t.Fatalf("ApplyUpsert v1 = (%t, %v), want (false, nil)", applied, err)
+	}
+	var title string
+	var version int64
+	if err := indexPool.QueryRow(ctx, `
+		SELECT title, version FROM documents WHERE user_id = $1 AND doc_id = $2
+	`, userID, docID).Scan(&title, &version); err != nil {
+		t.Fatalf("read derived document: %v", err)
+	}
+	if title != "Version Two" || version != 2 {
+		t.Fatalf("derived doc = (%q, %d), want (Version Two, 2)", title, version)
+	}
+	applied, err = svc.ApplyUpsert(ctx, IndexUpsertInput{
+		UserID: userID, DocID: docID, Title: "Version Two B", Body: "Body two b",
+		Version: 2, UpdatedAt: now.Add(time.Second), Epoch: 0,
+	})
+	if err != nil || !applied {
+		t.Fatalf("ApplyUpsert same version = (%t, %v), want (true, nil)", applied, err)
+	}
+	if err := indexPool.QueryRow(ctx, `
+		SELECT title, version FROM documents WHERE user_id = $1 AND doc_id = $2
+	`, userID, docID).Scan(&title, &version); err != nil {
+		t.Fatalf("read updated derived document: %v", err)
+	}
+	if title != "Version Two B" || version != 2 {
+		t.Fatalf("derived doc = (%q, %d), want (Version Two B, 2)", title, version)
+	}
+}
+
+func TestSearchWorkerRedeliveryAfterIndexCommitIsIdempotent(t *testing.T) {
+	sourcePool, indexPool := openSearchTestPools(t)
+	svc, server := newSearchTestService(t, sourcePool, indexPool, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	userID := testutil.MustUUID(t)
+	requestID := testutil.MustUUID(t)
+	doc1 := testutil.MustUUID(t)
+	doc2 := testutil.MustUUID(t)
+	putSearchDocument(t, server.Client(), server.URL, userID, doc1,
+		"Synthetic Note One", "Body one")
+	putSearchDocument(t, server.Client(), server.URL, userID, doc2,
+		"Synthetic Note Two", "Body two")
+
+	// Fail once after the index transaction commits and before the source
+	// outbox row is marked processed: the event is re-delivered.
+	failOnce := true
+	svc.hooks.afterIndexApply = func(ctx context.Context, event OutboxEvent) error {
+		if event.UserID == userID && failOnce {
+			failOnce = false
+			return errors.New("injected failure after index commit")
+		}
+		return nil
+	}
+	didWork, err := svc.ProcessOnce(ctx)
+	if err == nil || !didWork {
+		t.Fatalf("first ProcessOnce = (%t, %v), want (true, error)", didWork, err)
+	}
+	var pending, processed int64
+	var lastError *string
+	if err := sourcePool.QueryRow(ctx, `
+		SELECT
+			count(*) FILTER (WHERE processed_at IS NULL),
+			count(*) FILTER (WHERE processed_at IS NOT NULL),
+			max(last_error)
+		FROM outbox
+		WHERE user_id = $1
+	`, userID).Scan(&pending, &processed, &lastError); err != nil {
+		t.Fatalf("read outbox after injected failure: %v", err)
+	}
+	if pending != 2 || processed != 0 || lastError == nil || *lastError == "" {
+		t.Fatalf("outbox after injected failure: pending=%d processed=%d last_error=%v", pending, processed, lastError)
+	}
+	var derived int64
+	if err := indexPool.QueryRow(ctx, `
+		SELECT count(*) FROM documents WHERE user_id = $1
+	`, userID).Scan(&derived); err != nil {
+		t.Fatalf("count derived docs after index commit: %v", err)
+	}
+	if derived != 1 {
+		t.Fatalf("derived docs after commit-before-mark failure = %d, want 1", derived)
+	}
+
+	svc.hooks.afterIndexApply = nil
+	if processedCount := drainSearchOutbox(t, svc, ctx); processedCount != 2 {
+		t.Fatalf("redelivery drained %d events, want 2", processedCount)
+	}
+	if err := indexPool.QueryRow(ctx, `
+		SELECT count(*) FROM documents WHERE user_id = $1
+	`, userID).Scan(&derived); err != nil {
+		t.Fatalf("count derived docs after redelivery: %v", err)
+	}
+	if derived != 2 {
+		t.Fatalf("derived docs after redelivery = %d, want 2", derived)
+	}
+	if err := sourcePool.QueryRow(ctx, `
+		SELECT
+			count(*) FILTER (WHERE processed_at IS NULL),
+			count(*) FILTER (WHERE processed_at IS NOT NULL)
+		FROM outbox WHERE user_id = $1
+	`, userID).Scan(&pending, &processed); err != nil {
+		t.Fatalf("read outbox after redelivery: %v", err)
+	}
+	if pending != 0 || processed != 2 {
+		t.Fatalf("outbox after redelivery: pending=%d processed=%d, want 0 and 2", pending, processed)
+	}
+
+	// Evict redelivery: index commit succeeds, source marking fails, retry is harmless.
+	installSearchFence(t, server.Client(), server.URL, userID, requestID, 1)
+	eraseSearchUser(t, server.Client(), server.URL, userID, requestID, 1)
+	failOnce = true
+	svc.hooks.afterIndexApply = func(ctx context.Context, event OutboxEvent) error {
+		if event.UserID == userID && event.Op == "evict" && failOnce {
+			failOnce = false
+			return errors.New("injected evict failure after index commit")
+		}
+		return nil
+	}
+	didWork, err = svc.ProcessOnce(ctx)
+	if err == nil || !didWork {
+		t.Fatalf("evict ProcessOnce = (%t, %v), want (true, error)", didWork, err)
+	}
+	if err := indexPool.QueryRow(ctx, `
+		SELECT count(*) FROM documents WHERE user_id = $1
+	`, userID).Scan(&derived); err != nil {
+		t.Fatalf("count derived docs after evict commit: %v", err)
+	}
+	if derived != 0 {
+		t.Fatalf("derived docs after evict index commit = %d, want 0", derived)
+	}
+	var eventPending int64
+	if err := sourcePool.QueryRow(ctx, `
+		SELECT count(*) FROM outbox
+		WHERE user_id = $1 AND op = 'evict' AND processed_at IS NULL
+	`, userID).Scan(&eventPending); err != nil {
+		t.Fatalf("count pending evict after injected failure: %v", err)
+	}
+	if eventPending != 1 {
+		t.Fatalf("pending evict events after injected failure = %d, want 1", eventPending)
+	}
+
+	svc.hooks.afterIndexApply = nil
+	if processedCount := drainSearchOutbox(t, svc, ctx); processedCount != 1 {
+		t.Fatalf("evict redelivery drained %d events, want 1", processedCount)
+	}
+	final := searchAttestation(t, server.Client(), server.URL, userID)
+	if final.ResidualPII != 0 || final.SourceResidualDocs != 0 ||
+		final.DerivedResidualDocs != 0 || final.OutboxPending != 0 {
+		t.Fatalf("final attestation = %+v, want all zero", final)
+	}
+	var derivedStatus string
+	var derivedEpoch int64
+	if err := indexPool.QueryRow(ctx, `
+		SELECT status, epoch FROM derived_user_fence WHERE user_id = $1
+	`, userID).Scan(&derivedStatus, &derivedEpoch); err != nil {
+		t.Fatalf("read derived fence after redelivery: %v", err)
+	}
+	if derivedStatus != "fenced" || derivedEpoch != 1 {
+		t.Fatalf("derived fence after redelivery = (%q, %d), want (fenced, 1)", derivedStatus, derivedEpoch)
 	}
 }
