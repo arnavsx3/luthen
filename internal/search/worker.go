@@ -60,14 +60,17 @@ func (s *Service) ProcessOnce(ctx context.Context) (bool, error) {
 
 	var event OutboxEvent
 	var docID pgtype.UUID
+	// Future-dated rows are skipped; production uses wall time here, while
+	// deterministic tests move the service clock forward so the Compose
+	// worker cannot claim their events.
 	err = tx.QueryRow(ctx, `
 		SELECT id, user_id, doc_id, op, epoch, created_at
 		FROM outbox
-		WHERE processed_at IS NULL
+		WHERE processed_at IS NULL AND created_at <= $1
 		ORDER BY id
 		LIMIT 1
 		FOR UPDATE SKIP LOCKED
-	`).Scan(&event.ID, &event.UserID, &docID, &event.Op, &event.Epoch, &event.CreatedAt)
+	`, s.now()).Scan(&event.ID, &event.UserID, &docID, &event.Op, &event.Epoch, &event.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}

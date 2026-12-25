@@ -71,13 +71,19 @@ type Service struct {
 	index  *pgxpool.Pool
 	logger *slog.Logger
 	hooks  hooks
+	now    func() time.Time
 }
 
 func NewService(source, index *pgxpool.Pool, logger *slog.Logger) *Service {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Service{source: source, index: index, logger: logger}
+	return &Service{
+		source: source,
+		index:  index,
+		logger: logger,
+		now:    func() time.Time { return time.Now().UTC() },
+	}
 }
 
 func (s *Service) beginSource(ctx context.Context) (pgx.Tx, error) {
@@ -118,11 +124,13 @@ func (s *Service) PutDocument(ctx context.Context, userID, docID pgtype.UUID, ti
 		return 0, fmt.Errorf("upsert document: %w", err)
 	}
 
-	// Outbox rows carry IDs and metadata only, never title/body/PII.
+	// Outbox rows carry IDs and metadata only, never title/body/PII. The
+	// explicit timestamp lets tests advance the worker clock into the future so
+	// the Compose worker's wall-clock poller cannot claim their events.
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO outbox (user_id, doc_id, op, epoch)
-		VALUES ($1, $2, 'upsert', $3)
-	`, userID, docID, epoch); err != nil {
+		INSERT INTO outbox (user_id, doc_id, op, epoch, created_at)
+		VALUES ($1, $2, 'upsert', $3, $4)
+	`, userID, docID, epoch, s.now()); err != nil {
 		return 0, fmt.Errorf("enqueue upsert event: %w", err)
 	}
 	if s.hooks.afterDocumentWrite != nil {
@@ -311,10 +319,10 @@ func (s *Service) Attestation(ctx context.Context, userID pgtype.UUID) (Attestat
 	if err := s.source.QueryRow(ctx, `
 		SELECT
 			count(*),
-			(COALESCE(FLOOR(GREATEST(EXTRACT(EPOCH FROM (now() - min(created_at))) * 1000, 0)), 0))::bigint
+			(COALESCE(FLOOR(GREATEST(EXTRACT(EPOCH FROM ($2::timestamptz - min(created_at))) * 1000, 0)), 0))::bigint
 		FROM outbox
 		WHERE user_id = $1 AND processed_at IS NULL
-	`, userID).Scan(&pending, &lagMS); err != nil {
+	`, userID, s.now()).Scan(&pending, &lagMS); err != nil {
 		return Attestation{}, fmt.Errorf("count pending outbox events: %w", err)
 	}
 	if lagMS < 0 {
