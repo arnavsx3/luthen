@@ -23,8 +23,8 @@ explicitly, then fix the docs in the same change.
   ADRs, run the demo, and ask questions.
 - Explain decisions as you build; do not just dump code. For each milestone, give the user:
   - a short walkthrough of the relevant ADR,
-  - the exact command to run the acceptance test,
-  - five interview questions they should be able to answer.
+  - the exact command to run the acceptance test.
+- Defer the five interview questions until the final project wrap-up (M7), not per milestone.
 - Scope is locked. Do not start a scope debate, do not produce another "v0.next" scope doc,
   and do not add features because they seem interesting. Build v1 one milestone at a time.
 - If a real blocker requires a scope or design change, ask one crisp question with a
@@ -154,7 +154,8 @@ The build plan is M0 through M7 in `docs/implementation.md`.
 5. Update `handoff.md` (what changed, commands that pass, exact next step) and any docs that
    became stale. ADRs are immutable once accepted: if a decision changes, add a new ADR that
    supersedes the old one.
-6. Commit with good hygiene. Tell the user what to run and the five interview questions.
+6. Commit with good hygiene. Tell the user what to run; defer the five interview questions until
+   the final project wrap-up.
 
 Do not start milestone N+1 until milestone N's acceptance test passes.
 
@@ -167,7 +168,8 @@ Do not start milestone N+1 until milestone N's acceptance test passes.
 - [ ] No secrets, PII, plaintext DEKs, or generated binaries committed
 - [ ] Relevant ADR read; deviations resolved or documented
 - [ ] `handoff.md` updated with current state and next step
-- [ ] User-facing summary includes ADR explanation, run command, and five interview questions
+- [ ] User-facing summary includes ADR explanation and run command (interview questions are
+      deferred to final project wrap-up)
 
 ## 7. Commit hygiene
 
@@ -184,6 +186,8 @@ Use Conventional Commits, imperative lowercase summaries, no trailing period:
 Rules:
 
 - One logical change per commit. Keep commits buildable when code exists.
+- Do not use a handoff-specific commit scope such as `docs(handoff):`; fold handoff updates
+  into the normal milestone commit (or an unscoped `docs:` commit).
 - Do not commit `.env`, keys, database volumes, binaries, coverage files, or downloaded data.
 - Do not rewrite pushed history without explicit user approval.
 - Never leave the repo dirty at the end of a session.

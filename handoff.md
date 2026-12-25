@@ -179,8 +179,8 @@ Read ADR-002 and `docs/implementation.md` §5.1, §5.2, §7.1, §9 (M1). Impleme
    without fence fails closed. Keep unit smoke tests.
 5. Acceptance: delete the seeded demo user via Profile endpoints; post-fence write gets 409;
    held pre-fence write is deleted; `gofmt`, `go vet ./...`, `make test`, `make integration`
-   pass; update handoff; commit and push; give user ADR-002 walkthrough, acceptance command,
-   five interview questions.
+   pass; update handoff in the milestone commit; commit and push; give user ADR-002
+   walkthrough and acceptance command (defer interview questions until final wrap-up).
 
 Do not start M2.
 
