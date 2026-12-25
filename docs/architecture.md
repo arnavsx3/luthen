@@ -1,6 +1,6 @@
 # Architecture
 
-**Status:** design accepted; implementation starts at M0.
+**Status:** design accepted; M0 complete, M1 is next.
 **Audience:** anyone who wants to understand Luthen without reading every ADR first.
 **Companion documents:** [Implementation guide](implementation.md) ·
 [ADRs](adr/README.md) · [Handoff](../handoff.md)
