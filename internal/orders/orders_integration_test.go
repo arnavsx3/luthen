@@ -419,3 +419,63 @@ func TestOrdersFenceAnonymizeRetainAndRetryHTTP(t *testing.T) {
 		t.Fatalf("remaining fence = (%q, %d), want (fenced, 1)", fenceStatus, fenceEpoch)
 	}
 }
+
+func TestOrdersEraseWithoutFenceFailsClosedHTTP(t *testing.T) {
+	pool := testutil.OpenPool(t, "ORDERS_TEST_DATABASE_URL", "orders")
+	server := newOrdersTestServer(t, pool, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	requestID := testutil.MustUUID(t)
+
+	// Existing customer row with no fence table entry at all.
+	noFenceUser := testutil.MustUUID(t)
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO customers (user_id, email, full_name, phone)
+		VALUES ($1, 'no-fence@example.test', 'No Fence', '+1-555-0111')
+	`, noFenceUser); err != nil {
+		t.Fatalf("insert unfenced customer: %v", err)
+	}
+	status, body := mustJSONRequest(t, server.Client(), http.MethodPost,
+		server.URL+"/internal/v1/users/"+noFenceUser.String()+"/erase",
+		map[string]any{"epoch": 1, "request_id": requestID.String()})
+	assertErrorCode(t, status, body, http.StatusConflict, "not_fenced")
+	var fenceCount int64
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM user_fence WHERE user_id = $1`, noFenceUser).Scan(&fenceCount); err != nil {
+		t.Fatalf("count fence rows: %v", err)
+	}
+	if fenceCount != 0 {
+		t.Fatalf("erase without fence created %d fence rows, want 0", fenceCount)
+	}
+	var email string
+	if err := pool.QueryRow(ctx, `SELECT email FROM customers WHERE user_id = $1`, noFenceUser).Scan(&email); err != nil {
+		t.Fatalf("read unfenced customer: %v", err)
+	}
+	if email != "no-fence@example.test" {
+		t.Fatalf("rejected erase changed customer email to %q", email)
+	}
+
+	// Active fence (created by a normal write) is still not eraseable.
+	activeUser := testutil.MustUUID(t)
+	createCustomer(t, server.Client(), server.URL, activeUser,
+		"active@example.test", "Active Customer", "+1-555-0122")
+	status, body = mustJSONRequest(t, server.Client(), http.MethodPost,
+		server.URL+"/internal/v1/users/"+activeUser.String()+"/erase",
+		map[string]any{"epoch": 1, "request_id": requestID.String()})
+	assertErrorCode(t, status, body, http.StatusConflict, "not_fenced")
+	if err := pool.QueryRow(ctx, `SELECT email FROM customers WHERE user_id = $1`, activeUser).Scan(&email); err != nil {
+		t.Fatalf("read active customer: %v", err)
+	}
+	if email != "active@example.test" {
+		t.Fatalf("rejected erase changed active customer email to %q", email)
+	}
+	var activeStatus string
+	var activeEpoch int64
+	if err := pool.QueryRow(ctx, `
+		SELECT status, epoch FROM user_fence WHERE user_id = $1
+	`, activeUser).Scan(&activeStatus, &activeEpoch); err != nil {
+		t.Fatalf("read active fence: %v", err)
+	}
+	if activeStatus != "active" || activeEpoch != 0 {
+		t.Fatalf("fence after rejected erase = (%q, %d), want (active, 0)", activeStatus, activeEpoch)
+	}
+}
