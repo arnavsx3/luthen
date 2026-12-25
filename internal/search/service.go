@@ -74,16 +74,33 @@ type Service struct {
 	now    func() time.Time
 }
 
-func NewService(source, index *pgxpool.Pool, logger *slog.Logger) *Service {
+// Option customizes a Service at construction time.
+type Option func(*Service)
+
+// WithClock injects a controlled clock for deterministic tests and worker
+// outbox scheduling. Production callers leave it unset.
+func WithClock(now func() time.Time) Option {
+	return func(s *Service) {
+		if now != nil {
+			s.now = now
+		}
+	}
+}
+
+func NewService(source, index *pgxpool.Pool, logger *slog.Logger, opts ...Option) *Service {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Service{
+	s := &Service{
 		source: source,
 		index:  index,
 		logger: logger,
 		now:    func() time.Time { return time.Now().UTC() },
 	}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
 }
 
 func (s *Service) beginSource(ctx context.Context) (pgx.Tx, error) {

@@ -76,11 +76,11 @@ func newSearchTestService(
 	configure func(*Service),
 ) (*Service, *httptest.Server) {
 	t.Helper()
-	svc := NewService(source, index, testutil.DiscardLogger())
 	// Match the orchestrator test pattern: a far-future clock keeps the
 	// Compose search worker (wall clock) from claiming test outbox rows while
 	// the tests drive ProcessOnce directly.
-	svc.now = func() time.Time { return searchTestClock }
+	svc := NewService(source, index, testutil.DiscardLogger(),
+		WithClock(func() time.Time { return searchTestClock }))
 	if configure != nil {
 		configure(svc)
 	}
