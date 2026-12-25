@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -539,5 +540,195 @@ func TestSearchOutboxEventsCarryMetadataOnly(t *testing.T) {
 	}
 	if strings.Contains(rowJSON, titleSentinel) || strings.Contains(rowJSON, bodySentinel) {
 		t.Fatalf("processed outbox row leaked document content: %s", rowJSON)
+	}
+}
+
+func TestHeldPreFenceSearchWriteBlocksFenceThenGetsErased(t *testing.T) {
+	sourcePool, indexPool := openSearchTestPools(t)
+	userID := testutil.MustUUID(t)
+	requestID := testutil.MustUUID(t)
+	docID := testutil.MustUUID(t)
+
+	writeHeld := make(chan struct{})
+	releaseWrite := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(releaseWrite) })
+	}
+	defer release()
+
+	svc, server := newSearchTestService(t, sourcePool, indexPool, func(svc *Service) {
+		svc.hooks.afterDocumentWrite = func(ctx context.Context, id pgtype.UUID) {
+			if id != userID {
+				return
+			}
+			close(writeHeld)
+			select {
+			case <-releaseWrite:
+			case <-ctx.Done():
+			}
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	writeDone := make(chan searchHTTPResult, 1)
+	go func() {
+		status, body, err := doSearchJSON(server.Client(), http.MethodPut,
+			server.URL+"/v1/users/"+userID.String()+"/documents/"+docID.String(),
+			map[string]any{"title": "Held Note", "body": "Held synthetic body"})
+		writeDone <- searchHTTPResult{status: status, body: body, err: err}
+	}()
+
+	select {
+	case <-writeHeld:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for pre-fence document write to acquire its fence lock")
+	}
+
+	fenceDone := make(chan searchHTTPResult, 1)
+	go func() {
+		status, body, err := doSearchJSON(server.Client(), http.MethodPost,
+			server.URL+"/internal/v1/users/"+userID.String()+"/fence",
+			map[string]any{"epoch": 1, "request_id": requestID.String()})
+		fenceDone <- searchHTTPResult{status: status, body: body, err: err}
+	}()
+
+	testutil.WaitForFenceLockWait(t, sourcePool)
+	select {
+	case res := <-fenceDone:
+		t.Fatalf("fence completed while pre-fence document write held lock: status=%d body=%s err=%v",
+			res.status, res.body, res.err)
+	default:
+	}
+
+	release()
+	writeRes := <-writeDone
+	if writeRes.err != nil || writeRes.status != http.StatusOK {
+		t.Fatalf("held pre-fence write = (%d, %s, %v), want 200", writeRes.status, writeRes.body, writeRes.err)
+	}
+	fenceRes := <-fenceDone
+	if fenceRes.err != nil || fenceRes.status != http.StatusOK {
+		t.Fatalf("fence install = (%d, %s, %v), want 200", fenceRes.status, fenceRes.body, fenceRes.err)
+	}
+
+	// Post-fence write is rejected and leaves the pre-fence document untouched.
+	status, body := mustSearchJSON(t, server.Client(), http.MethodPut,
+		server.URL+"/v1/users/"+userID.String()+"/documents/"+docID.String(),
+		map[string]any{"title": "Blocked", "body": "Blocked"})
+	assertSearchError(t, status, body, http.StatusConflict, "fenced")
+
+	erase := eraseSearchUser(t, server.Client(), server.URL, userID, requestID, 1)
+	if erase.DeletedSourceDocs != 1 {
+		t.Fatalf("erase deleted %d source docs, want 1 (held pre-fence write)", erase.DeletedSourceDocs)
+	}
+	preDrain := searchAttestation(t, server.Client(), server.URL, userID)
+	if preDrain.SourceResidualDocs != 0 || preDrain.OutboxPending != 2 {
+		t.Fatalf("pre-drain attestation = %+v, want source 0 pending 2", preDrain)
+	}
+	drainSearchOutbox(t, svc, ctx)
+	final := searchAttestation(t, server.Client(), server.URL, userID)
+	if final.ResidualPII != 0 || final.SourceResidualDocs != 0 ||
+		final.DerivedResidualDocs != 0 || final.OutboxPending != 0 {
+		t.Fatalf("final attestation = %+v, want all zero", final)
+	}
+}
+
+func TestSearchStaleUpsertPausedThenEvictIsDropped(t *testing.T) {
+	sourcePool, indexPool := openSearchTestPools(t)
+	userID := testutil.MustUUID(t)
+	requestID := testutil.MustUUID(t)
+	docID := testutil.MustUUID(t)
+
+	paused := make(chan struct{})
+	release := make(chan struct{})
+	var pausedOnce sync.Once
+	var releaseOnce sync.Once
+	releaseFn := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseFn()
+
+	svc, server := newSearchTestService(t, sourcePool, indexPool, func(svc *Service) {
+		svc.hooks.beforeIndexApply = func(ctx context.Context, event OutboxEvent) {
+			if event.UserID != userID || event.Op != "upsert" {
+				return
+			}
+			pausedOnce.Do(func() { close(paused) })
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	putSearchDocument(t, server.Client(), server.URL, userID, docID,
+		"Synthetic Stale Note", "Stale body sentinel")
+	installSearchFence(t, server.Client(), server.URL, userID, requestID, 1)
+
+	type result struct {
+		didWork bool
+		err     error
+	}
+	workerDone := make(chan result, 1)
+	go func() {
+		didWork, err := svc.ProcessOnce(context.Background())
+		workerDone <- result{didWork: didWork, err: err}
+	}()
+
+	select {
+	case <-paused:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for worker to pause before index apply")
+	}
+
+	// Erase the source while the stalled worker still holds the upsert claim.
+	erase := eraseSearchUser(t, server.Client(), server.URL, userID, requestID, 1)
+	if erase.DeletedSourceDocs != 1 {
+		t.Fatalf("erase deleted %d source docs, want 1", erase.DeletedSourceDocs)
+	}
+
+	// Another worker evicts the user in the index DB while the upsert is paused.
+	if err := svc.ApplyEvict(ctx, userID, 1); err != nil {
+		t.Fatalf("ApplyEvict: %v", err)
+	}
+	var docs int64
+	if err := indexPool.QueryRow(ctx, `
+		SELECT count(*) FROM documents WHERE user_id = $1
+	`, userID).Scan(&docs); err != nil {
+		t.Fatalf("count derived docs after evict: %v", err)
+	}
+	if docs != 0 {
+		t.Fatalf("derived docs after evict = %d, want 0", docs)
+	}
+
+	releaseFn()
+	select {
+	case res := <-workerDone:
+		if res.err != nil || !res.didWork {
+			t.Fatalf("paused upsert result = (%t, %v), want (true, nil)", res.didWork, res.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for paused upsert to resume")
+	}
+
+	// The resumed upsert must be dropped by derived_user_fence.
+	if err := indexPool.QueryRow(ctx, `
+		SELECT count(*) FROM documents WHERE user_id = $1
+	`, userID).Scan(&docs); err != nil {
+		t.Fatalf("count derived docs after resumed upsert: %v", err)
+	}
+	if docs != 0 {
+		t.Fatalf("resumed stale upsert resurrected %d derived docs", docs)
+	}
+
+	// The evict event is still pending and drains idempotently.
+	if processed := drainSearchOutbox(t, svc, ctx); processed != 1 {
+		t.Fatalf("drained %d evict events, want 1", processed)
+	}
+	final := searchAttestation(t, server.Client(), server.URL, userID)
+	if final.ResidualPII != 0 || final.SourceResidualDocs != 0 ||
+		final.DerivedResidualDocs != 0 || final.OutboxPending != 0 {
+		t.Fatalf("final attestation = %+v, want all zero", final)
 	}
 }
