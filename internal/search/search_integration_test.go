@@ -997,3 +997,105 @@ func TestSearchWorkerRedeliveryAfterIndexCommitIsIdempotent(t *testing.T) {
 		t.Fatalf("derived fence after redelivery = (%q, %d), want (fenced, 1)", derivedStatus, derivedEpoch)
 	}
 }
+
+func TestSearchDerivedFenceLockSerializesUpsertAndEvict(t *testing.T) {
+	sourcePool, indexPool := openSearchTestPools(t)
+	userID := testutil.MustUUID(t)
+	docID := testutil.MustUUID(t)
+
+	lockHeld := make(chan struct{})
+	release := make(chan struct{})
+	var heldOnce sync.Once
+	var releaseOnce sync.Once
+	releaseFn := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseFn()
+
+	svc, _ := newSearchTestService(t, sourcePool, indexPool, func(svc *Service) {
+		svc.hooks.afterIndexFenceLock = func(ctx context.Context, id pgtype.UUID) {
+			if id != userID {
+				return
+			}
+			heldOnce.Do(func() { close(lockHeld) })
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	type result struct {
+		applied bool
+		err     error
+	}
+	upsertDone := make(chan result, 1)
+	go func() {
+		applied, err := svc.ApplyUpsert(context.Background(), IndexUpsertInput{
+			UserID:    userID,
+			DocID:     docID,
+			Title:     "Synthetic Lock Note",
+			Body:      "Synthetic lock body",
+			Version:   1,
+			UpdatedAt: time.Now().UTC(),
+			Epoch:     0,
+		})
+		upsertDone <- result{applied: applied, err: err}
+	}()
+
+	select {
+	case <-lockHeld:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for upsert to hold derived fence FOR SHARE")
+	}
+
+	evictDone := make(chan error, 1)
+	go func() {
+		evictDone <- svc.ApplyEvict(context.Background(), userID, 1)
+	}()
+	testutil.WaitForFenceLockWait(t, indexPool)
+	select {
+	case err := <-evictDone:
+		t.Fatalf("evict completed while upsert held derived fence lock: %v", err)
+	default:
+	}
+
+	releaseFn()
+	select {
+	case res := <-upsertDone:
+		if res.err != nil || !res.applied {
+			t.Fatalf("paused upsert = (%t, %v), want (true, nil)", res.applied, res.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for paused upsert to finish")
+	}
+	select {
+	case err := <-evictDone:
+		if err != nil {
+			t.Fatalf("ApplyEvict: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for eviction after upsert released lock")
+	}
+
+	// The upsert committed before eviction, then eviction deleted its document.
+	var docs int64
+	if err := indexPool.QueryRow(ctx, `
+		SELECT count(*) FROM documents WHERE user_id = $1
+	`, userID).Scan(&docs); err != nil {
+		t.Fatalf("count derived docs after serialized evict: %v", err)
+	}
+	if docs != 0 {
+		t.Fatalf("derived docs after serialized evict = %d, want 0", docs)
+	}
+	var status string
+	var epoch int64
+	if err := indexPool.QueryRow(ctx, `
+		SELECT status, epoch FROM derived_user_fence WHERE user_id = $1
+	`, userID).Scan(&status, &epoch); err != nil {
+		t.Fatalf("read derived fence: %v", err)
+	}
+	if status != "fenced" || epoch != 1 {
+		t.Fatalf("derived fence = (%q, %d), want (fenced, 1)", status, epoch)
+	}
+}
