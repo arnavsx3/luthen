@@ -38,6 +38,10 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	ordersURL, err := config.Require("ORDERS_URL")
+	if err != nil {
+		return err
+	}
 
 	maxAttempts, err := envPositiveInt("ORCH_MAX_ATTEMPTS", 5)
 	if err != nil {
@@ -68,6 +72,7 @@ func run(logger *slog.Logger) error {
 	orch, err := orchestrator.New(pool, orchestrator.Config{
 		IdentityURL:   identityURL,
 		ProfileURL:    profileURL,
+		OrdersURL:     ordersURL,
 		MaxAttempts:   maxAttempts,
 		RetryBase:     retryBase,
 		RetryMax:      retryMax,

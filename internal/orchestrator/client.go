@@ -31,6 +31,11 @@ type profileClient struct {
 	baseURL string
 }
 
+type ordersClient struct {
+	http    *http.Client
+	baseURL string
+}
+
 type tombstoneRequest struct {
 	UserID    pgtype.UUID `json:"user_id"`
 	RequestID pgtype.UUID `json:"request_id"`
@@ -59,6 +64,26 @@ type eraseProfileRequest struct {
 type eraseProfileResponse struct {
 	DeletedRows int64 `json:"deleted_rows"`
 	ResidualPII int64 `json:"residual_pii"`
+}
+
+type fenceOrdersRequest struct {
+	Epoch     int64       `json:"epoch"`
+	RequestID pgtype.UUID `json:"request_id"`
+}
+
+type fenceOrdersResponse struct {
+	Fenced bool  `json:"fenced"`
+	Epoch  int64 `json:"epoch"`
+}
+
+type eraseOrdersRequest struct {
+	RequestID pgtype.UUID `json:"request_id"`
+	Epoch     int64       `json:"epoch"`
+}
+
+type eraseOrdersResponse struct {
+	Anonymized      bool  `json:"anonymized"`
+	RetainedRecords int64 `json:"retained_records"`
 }
 
 func (c *identityClient) Tombstone(ctx context.Context, req Request) error {
@@ -121,6 +146,46 @@ func (c *profileClient) Erase(ctx context.Context, req Request) error {
 			Retryable: false,
 			Message:   fmt.Sprintf("profile: erase left %d residual rows", response.ResidualPII),
 		}
+	}
+	return nil
+}
+
+func (c *ordersClient) Fence(ctx context.Context, req Request) error {
+	epoch, err := requestTombstoneEpoch(req)
+	if err != nil {
+		return err
+	}
+	var response fenceOrdersResponse
+	path := "/internal/v1/users/" + req.UserID.String() + "/fence"
+	if err := callService(ctx, c.http, "orders", http.MethodPost,
+		c.baseURL+path, fenceOrdersRequest{
+			Epoch:     epoch,
+			RequestID: req.RequestID,
+		}, &response); err != nil {
+		return err
+	}
+	if !response.Fenced || response.Epoch != epoch {
+		return &StepError{Retryable: false, Message: "orders: unexpected fence response"}
+	}
+	return nil
+}
+
+func (c *ordersClient) Anonymize(ctx context.Context, req Request) error {
+	epoch, err := requestTombstoneEpoch(req)
+	if err != nil {
+		return err
+	}
+	var response eraseOrdersResponse
+	path := "/internal/v1/users/" + req.UserID.String() + "/erase"
+	if err := callService(ctx, c.http, "orders", http.MethodPost,
+		c.baseURL+path, eraseOrdersRequest{
+			RequestID: req.RequestID,
+			Epoch:     epoch,
+		}, &response); err != nil {
+		return err
+	}
+	if !response.Anonymized {
+		return &StepError{Retryable: false, Message: "orders: unexpected erase response"}
 	}
 	return nil
 }

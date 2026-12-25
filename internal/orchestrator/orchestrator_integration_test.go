@@ -19,6 +19,7 @@ import (
 
 	"github.com/arnavsx3/luthen/internal/api"
 	"github.com/arnavsx3/luthen/internal/identity"
+	"github.com/arnavsx3/luthen/internal/orders"
 	"github.com/arnavsx3/luthen/internal/profile"
 	"github.com/arnavsx3/luthen/internal/testutil"
 )
@@ -50,8 +51,10 @@ type orchestratorTestEnv struct {
 	orchPool       *pgxpool.Pool
 	identityPool   *pgxpool.Pool
 	profilePool    *pgxpool.Pool
+	ordersPool     *pgxpool.Pool
 	identityServer *httptest.Server
 	profileServer  *httptest.Server
+	ordersServer   *httptest.Server
 	clock          *fakeClock
 }
 
@@ -62,6 +65,7 @@ func newOrchestratorTestEnv(t *testing.T) *orchestratorTestEnv {
 		orchPool:     testutil.OpenPool(t, "ORCHESTRATOR_TEST_DATABASE_URL", "orchestrator"),
 		identityPool: testutil.OpenPool(t, "IDENTITY_TEST_DATABASE_URL", "identity"),
 		profilePool:  testutil.OpenPool(t, "PROFILE_TEST_DATABASE_URL", "profile"),
+		ordersPool:   testutil.OpenPool(t, "ORDERS_TEST_DATABASE_URL", "orders"),
 		clock:        newFakeClock(),
 	}
 	// Remove rows left by earlier integration runs. Real requests use wall-clock
@@ -72,6 +76,7 @@ func newOrchestratorTestEnv(t *testing.T) *orchestratorTestEnv {
 	}
 	env.identityServer = newIdentityTestServer(t, env.identityPool)
 	env.profileServer = newProfileTestServer(t, env.profilePool)
+	env.ordersServer = newOrdersTestServer(t, env.ordersPool)
 	return env
 }
 
@@ -97,11 +102,23 @@ func newProfileTestServer(t *testing.T, pool *pgxpool.Pool) *httptest.Server {
 	return server
 }
 
+func newOrdersTestServer(t *testing.T, pool *pgxpool.Pool) *httptest.Server {
+	t.Helper()
+	mux := api.NewMux(testutil.DiscardLogger(), "orders",
+		api.DatabaseCheck("orders", pool, "customers"),
+	)
+	orders.NewService(pool, testutil.DiscardLogger()).Register(mux)
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	return server
+}
+
 func (e *orchestratorTestEnv) newOrchestrator(t *testing.T, configure func(*Config)) (*Orchestrator, *httptest.Server) {
 	t.Helper()
 	cfg := Config{
 		IdentityURL: e.identityServer.URL,
 		ProfileURL:  e.profileServer.URL,
+		OrdersURL:   e.ordersServer.URL,
 		Clock:       e.clock,
 	}
 	if configure != nil {
@@ -224,6 +241,31 @@ func seedProfile(t *testing.T, env *orchestratorTestEnv, userID pgtype.UUID) {
 	}
 }
 
+func seedOrders(t *testing.T, env *orchestratorTestEnv, userID pgtype.UUID) {
+	t.Helper()
+	result := mustDoTestJSON(t, env.ordersServer.Client(), context.Background(), http.MethodPut,
+		env.ordersServer.URL+"/v1/customers/"+userID.String(), nil, map[string]any{
+			"email":     "synthetic.user@example.test",
+			"full_name": "Synthetic User",
+			"phone":     "+1-555-0100",
+		})
+	if result.Status != http.StatusOK {
+		t.Fatalf("seed orders customer status = %d, want 200; body=%s", result.Status, result.Body)
+	}
+	result = mustDoTestJSON(t, env.ordersServer.Client(), context.Background(), http.MethodPost,
+		env.ordersServer.URL+"/v1/orders", nil, map[string]any{
+			"customer_id":      userID.String(),
+			"amount_cents":     2599,
+			"currency":         "USD",
+			"status":           "paid",
+			"shipping_name":    "Synthetic User",
+			"shipping_address": "1 Synthetic Street, Testville",
+		})
+	if result.Status != http.StatusCreated {
+		t.Fatalf("seed orders order status = %d, want 201; body=%s", result.Status, result.Body)
+	}
+}
+
 func seedSession(t *testing.T, env *orchestratorTestEnv, userID pgtype.UUID) {
 	t.Helper()
 	result := mustDoTestJSON(t, env.identityServer.Client(), context.Background(), http.MethodPost,
@@ -262,6 +304,7 @@ func TestOrchestratorRequestLifecycleAndIdempotency(t *testing.T) {
 	key := "lifecycle-" + testutil.MustUUID(t).String()
 	seedProfile(t, env, userID)
 	seedSession(t, env, userID)
+	seedOrders(t, env, userID)
 
 	created := createTestRequest(t, server.Client(), ctx, server.URL, key, userID)
 
@@ -311,8 +354,8 @@ func TestOrchestratorRequestLifecycleAndIdempotency(t *testing.T) {
 		status.LastError != nil || status.EvidenceAvailable {
 		t.Fatalf("initial status = %+v", status)
 	}
-	if len(status.Steps) != 3 {
-		t.Fatalf("initial steps = %+v, want 3 M2 steps", status.Steps)
+	if len(status.Steps) != 5 {
+		t.Fatalf("initial steps = %+v, want 5 steps", status.Steps)
 	}
 	wantSteps := []struct {
 		name     string
@@ -320,7 +363,9 @@ func TestOrchestratorRequestLifecycleAndIdempotency(t *testing.T) {
 	}{
 		{"tombstone_identity", 1},
 		{"fence_profile", 2},
+		{"fence_orders", 3},
 		{"delete_profile", 5},
+		{"anonymize_orders", 6},
 	}
 	for i, want := range wantSteps {
 		step := status.Steps[i]
@@ -372,8 +417,13 @@ func TestOrchestratorRequestLifecycleAndIdempotency(t *testing.T) {
 	}
 	status = getTestStatus(t, server.Client(), ctx, server.URL, created.RequestID.String())
 	if status.Status != RequestRunning || status.TombstoneEpoch == nil || *status.TombstoneEpoch != 1 ||
-		status.Steps[0].Status != StepDone || status.Steps[1].Status != StepPending || status.Steps[2].Status != StepPending {
+		status.Steps[0].Status != StepDone {
 		t.Fatalf("status after step 1 = %+v", status)
+	}
+	for i := 1; i < len(status.Steps); i++ {
+		if status.Steps[i].Status != StepPending {
+			t.Fatalf("step %d after step 1 = %+v, want pending", i, status.Steps[i])
+		}
 	}
 
 	// Step 2: Profile fence; post-fence writes are rejected.
@@ -405,15 +455,122 @@ func TestOrchestratorRequestLifecycleAndIdempotency(t *testing.T) {
 		t.Fatalf("post-fence profile write status = %d, want 409; body=%s", postFenceUse.Status, postFenceUse.Body)
 	}
 
-	// Step 3: Profile hard delete completes the request.
+	// Step 3: Orders fence; post-fence writes are rejected and data is still present.
 	didWork, err = orch.RunOnce(ctx)
 	if err != nil || !didWork {
 		t.Fatalf("RunOnce step 3 = (%t, %v), want (true, nil)", didWork, err)
+	}
+	var ordersFenceStatus string
+	var ordersFenceEpoch int64
+	if err := env.ordersPool.QueryRow(ctx, `
+		SELECT status, epoch FROM user_fence WHERE user_id = $1
+	`, userID).Scan(&ordersFenceStatus, &ordersFenceEpoch); err != nil {
+		t.Fatalf("read orders fence: %v", err)
+	}
+	if ordersFenceStatus != "fenced" || ordersFenceEpoch != 1 {
+		t.Fatalf("orders fence = (%q, %d), want (fenced, 1)", ordersFenceStatus, ordersFenceEpoch)
+	}
+	postFenceCustomer := mustDoTestJSON(t, env.ordersServer.Client(), ctx, http.MethodPut,
+		env.ordersServer.URL+"/v1/customers/"+userID.String(), nil, map[string]any{
+			"email":     "blocked@example.test",
+			"full_name": "Blocked",
+			"phone":     "+1-555-0199",
+		})
+	if postFenceCustomer.Status != http.StatusConflict {
+		t.Fatalf("post-fence customer write status = %d, want 409; body=%s", postFenceCustomer.Status, postFenceCustomer.Body)
+	}
+	postFenceOrder := mustDoTestJSON(t, env.ordersServer.Client(), ctx, http.MethodPost,
+		env.ordersServer.URL+"/v1/orders", nil, map[string]any{
+			"customer_id":      userID.String(),
+			"amount_cents":     9999,
+			"currency":         "USD",
+			"status":           "paid",
+			"shipping_name":    "Blocked",
+			"shipping_address": "Blocked",
+		})
+	if postFenceOrder.Status != http.StatusConflict {
+		t.Fatalf("post-fence order write status = %d, want 409; body=%s", postFenceOrder.Status, postFenceOrder.Body)
+	}
+	var customerEmail string
+	if err := env.ordersPool.QueryRow(ctx, `
+		SELECT email FROM customers WHERE user_id = $1
+	`, userID).Scan(&customerEmail); err != nil {
+		t.Fatalf("read customer after post-fence writes: %v", err)
+	}
+	if customerEmail != "synthetic.user@example.test" {
+		t.Fatalf("post-fence writes mutated customer email to %q", customerEmail)
+	}
+	status = getTestStatus(t, server.Client(), ctx, server.URL, created.RequestID.String())
+	if status.Status != RequestRunning || status.Steps[2].Status != StepDone ||
+		status.Steps[3].Status != StepPending || status.Steps[4].Status != StepPending {
+		t.Fatalf("status after orders fence = %+v", status)
+	}
+
+	// Step 4: Profile hard delete; orders must wait for the later position.
+	didWork, err = orch.RunOnce(ctx)
+	if err != nil || !didWork {
+		t.Fatalf("RunOnce step 4 = (%t, %v), want (true, nil)", didWork, err)
+	}
+	status = getTestStatus(t, server.Client(), ctx, server.URL, created.RequestID.String())
+	if status.Status != RequestRunning || status.Steps[3].Status != StepDone ||
+		status.Steps[4].Status != StepPending {
+		t.Fatalf("status after profile delete = %+v", status)
+	}
+	var preAnonymizeEmail string
+	if err := env.ordersPool.QueryRow(ctx, `
+		SELECT email FROM customers WHERE user_id = $1
+	`, userID).Scan(&preAnonymizeEmail); err != nil {
+		t.Fatalf("read customer before anonymize: %v", err)
+	}
+	if preAnonymizeEmail != "synthetic.user@example.test" {
+		t.Fatalf("customer PII changed before anonymize_orders step: %q", preAnonymizeEmail)
+	}
+
+	// Step 5: Orders anonymize completes the request.
+	didWork, err = orch.RunOnce(ctx)
+	if err != nil || !didWork {
+		t.Fatalf("RunOnce step 5 = (%t, %v), want (true, nil)", didWork, err)
 	}
 	status = getTestStatus(t, server.Client(), ctx, server.URL, created.RequestID.String())
 	if status.Status != RequestCompleted || status.CompletedAt == nil || status.LastError != nil ||
 		status.EvidenceAvailable || status.TombstoneEpoch == nil || *status.TombstoneEpoch != 1 {
 		t.Fatalf("completed status = %+v", status)
+	}
+	var retainedOrders, residualOrderPII int64
+	if err := env.ordersPool.QueryRow(ctx, `
+		SELECT count(*), count(*) FILTER (WHERE shipping_name IS NOT NULL OR shipping_address IS NOT NULL)
+		FROM orders WHERE customer_id = $1
+	`, userID).Scan(&retainedOrders, &residualOrderPII); err != nil {
+		t.Fatalf("read orders after anonymize: %v", err)
+	}
+	if retainedOrders != 1 || residualOrderPII != 0 {
+		t.Fatalf("orders after anonymize: retained=%d residual_shipping=%d, want 1 and 0", retainedOrders, residualOrderPII)
+	}
+	var anonymizedEmail, anonymizedAt *string
+	if err := env.ordersPool.QueryRow(ctx, `
+		SELECT email, anonymized_at::text FROM customers WHERE user_id = $1
+	`, userID).Scan(&anonymizedEmail, &anonymizedAt); err != nil {
+		t.Fatalf("read anonymized customer: %v", err)
+	}
+	if anonymizedEmail != nil || anonymizedAt == nil {
+		t.Fatalf("customer after anonymize: email=%v anonymized_at=%v", anonymizedEmail, anonymizedAt)
+	}
+	ordersAttestation := mustDoTestJSON(t, env.ordersServer.Client(), ctx, http.MethodGet,
+		env.ordersServer.URL+"/internal/v1/users/"+userID.String()+"/attestation", nil, nil)
+	if ordersAttestation.Status != http.StatusOK {
+		t.Fatalf("orders attestation status = %d, want 200; body=%s", ordersAttestation.Status, ordersAttestation.Body)
+	}
+	var ordersAttestationBody struct {
+		ResidualPII      int64 `json:"residual_pii"`
+		RetainedRecords  int64 `json:"retained_records"`
+		BrokenReferences int64 `json:"broken_references"`
+	}
+	if err := json.Unmarshal(ordersAttestation.Body, &ordersAttestationBody); err != nil {
+		t.Fatalf("decode orders attestation: %v", err)
+	}
+	if ordersAttestationBody.ResidualPII != 0 || ordersAttestationBody.RetainedRecords != 1 ||
+		ordersAttestationBody.BrokenReferences != 0 {
+		t.Fatalf("orders attestation = %+v, want residual 0 retained 1 broken 0", ordersAttestationBody)
 	}
 	for i, step := range status.Steps {
 		if step.Status != StepDone || step.Attempts != 1 || step.LastError != nil {

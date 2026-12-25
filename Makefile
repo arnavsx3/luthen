@@ -28,12 +28,14 @@ test:
 
 IDENTITY_TEST_DATABASE_URL ?= postgres://identity_app:luthen_identity_dev@127.0.0.1:5432/identity?sslmode=disable
 PROFILE_TEST_DATABASE_URL ?= postgres://profile_app:luthen_profile_dev@127.0.0.1:5432/profile?sslmode=disable
+ORDERS_TEST_DATABASE_URL ?= postgres://orders_app:luthen_orders_dev@127.0.0.1:5432/orders?sslmode=disable
 ORCHESTRATOR_TEST_DATABASE_URL ?= postgres://orchestrator_app:luthen_orchestrator_dev@127.0.0.1:5432/orchestrator?sslmode=disable
 
 integration:
 	@docker compose ps --status running --services | grep -qx postgres || { echo "integration: postgres is not running; run 'make up' first" >&2; exit 1; }
 	IDENTITY_TEST_DATABASE_URL='$(IDENTITY_TEST_DATABASE_URL)' \
 	PROFILE_TEST_DATABASE_URL='$(PROFILE_TEST_DATABASE_URL)' \
+	ORDERS_TEST_DATABASE_URL='$(ORDERS_TEST_DATABASE_URL)' \
 	ORCHESTRATOR_TEST_DATABASE_URL='$(ORCHESTRATOR_TEST_DATABASE_URL)' \
 	go test -p 1 -tags=integration ./...
 
