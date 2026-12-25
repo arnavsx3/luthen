@@ -1,6 +1,6 @@
 # Implementation guide
 
-**Status:** design accepted; **M3 complete** (Orders anonymize + retain, orchestrator steps 1, 2, 3, 5, 6). M4 is next.
+**Status:** design accepted; **M4 complete** (Search source/outbox/worker/derived index, orchestrator steps 4 and 7; all seven current steps). M5 is next.
 **Audience:** whoever is building the next milestone.
 **Read first:** [Architecture](architecture.md) and [AGENTS.md](../AGENTS.md). The ADRs are
 linked throughout.
@@ -908,7 +908,7 @@ effects.
 **Acceptance:** after deletion orders are anonymized, financial count/sum unchanged,
 retained records exist, residual PII 0; retrying erase does not mutate twice.
 
-### M4 — Search source, outbox, worker, derived index
+### M4 — Search source, outbox, worker, derived index (complete)
 
 **ADR:** [005](adr/005-derived-search-index.md) · **Depends on:** M3
 

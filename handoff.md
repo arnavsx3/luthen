@@ -3,8 +3,8 @@
 **Last updated:** 2026-12-26
 **Repository:** https://github.com/arnavsx3/luthen
 **Branch:** `main`
-**Current milestone:** **M3 complete** — Orders anonymization and retention, fence/erase/attestation endpoints, and orchestrator steps 1, 2, 3, 5, 6 verified; **M4 is next**
-**Remote:** `origin` is linked; M0–M3 commits are pushed to `main`.
+**Current milestone:** **M4 complete** — Search source, metadata-only outbox, derived index with its own fence, worker, attestation, and orchestrator steps 4, 7 verified; **M5 is next**
+**Remote:** `origin` is linked; M0–M4 commits are pushed to `main`.
 
 This file is the first thing to read after `AGENTS.md`. It records what actually exists,
 what was decided, and exactly what the next session should do. Keep it short enough to read
@@ -103,8 +103,8 @@ exist and are covered by real-Postgres integration tests:
   while non-terminal, waits for completion, verifies ordered steps, evidence 409, exactly
   one tombstone, no profile, and CLI status output.
 
-**M3 is complete.** Orders anonymizes PII while retaining financial rows, and the
-orchestrator runs five real steps:
+**M3 is complete.** Orders anonymizes PII while retaining financial rows. At the end of M3
+the orchestrator ran five real steps (M4 later added the two Search steps):
 
 - `internal/orders`: `PUT /v1/customers/{user_id}` and `POST /v1/orders` use explicit
   `READ COMMITTED` transactions with `fence.AcquireForWrite` first (`409 fenced`, failing
@@ -130,7 +130,51 @@ orchestrator runs five real steps:
   leaving `anonymized_at` and financials unchanged, and post-fence writes returning
   `409 fenced`. `scripts/acceptance-m2.sh` expectations were updated to the five-step plan.
 
-The next session starts at M4 (see §6). Do not start M4 until reading ADR-005 and the M4
+**M4 is complete.** Search evicts across its source database and derived index, and the
+orchestrator runs seven real steps:
+
+- `internal/search`: explicit `READ COMMITTED` source transactions use
+  `fence.AcquireForWrite` first for document writes; writes upsert a monotonic version and
+  enqueue metadata-only `upsert` outbox rows (IDs/op/epoch/timestamps only). `InstallFence`
+  and `Erase` use the shared fence protocol; erase locks `user_fence FOR UPDATE`, deletes
+  source documents, and enqueues at most one `evict` event per `(user, epoch)` via the
+  partial unique index plus `ON CONFLICT DO NOTHING`, so retries are idempotent.
+  `Search` implements the optional literal case-insensitive substring query over the
+  derived index. `Attestation` reports `residual_pii = source + derived`, both residual doc
+  counts, pending outbox count, oldest-pending age in ms, and `checked_at`.
+- Index handlers: `ApplyUpsert` locks/creates `derived_user_fence FOR SHARE` inside the
+  index transaction, drops missing/fenced/old-epoch events without writing, enforces
+  `EXCLUDED.version >= documents.version`, and commits atomically. `ApplyEvict`
+  monotonically upserts the derived fence to `fenced` and deletes all derived documents;
+  the fence row is never deleted and repeat evictions are harmless.
+- Worker: `ProcessOnce` claims the oldest pending source outbox row with
+  `FOR UPDATE SKIP LOCKED` in a source transaction, reads the current source document for
+  upserts (skipping if deleted), applies the index transaction, and only then marks
+  `processed_at`. On failure it rolls back the source transaction so the event stays
+  pending and records a sanitized `last_error` separately. `RunWorker` polls and shuts
+  down gracefully; `cmd/search` wires routes, both database readiness checks, and
+  `WORKER_ENABLED`/`WORKER_POLL_INTERVAL`.
+- Orchestrator: real Search clients call `POST /internal/v1/users/{id}/fence` at position 4
+  (`fence_search`) and `POST .../erase` at position 7 (`evict_search`); plans now contain
+  seven steps at positions 1–7. `cmd/orchestrator` requires `SEARCH_URL` (Compose sets
+  `http://search:8084`), and `make integration` passes both Search test DSNs.
+- Tests: unit handler/validation tests plus real-Postgres integration coverage for
+  source fence ordering and post-fence 409s, version increment, PII-free metadata-only
+  outbox rows, deterministic held-before-index-apply barrier proving a stalled pre-fence
+  upsert cannot resurrect after eviction, delayed stale upsert after eviction, redelivery
+  idempotency, derived fence lock serialization, erase idempotency, and attestation
+  convergence. Orchestrator integration tests cover the seven-step lifecycle and Search
+  source/index effects, with a far-future test clock keeping Compose workers from claiming
+  test rows.
+- `scripts/acceptance-m4.sh` seeds the demo user, verifies seeded source/derived
+  convergence and metadata-only outbox, searches the derived index, runs a full deletion
+  request through Compose, verifies all seven steps and Search attestation zeros, rejects
+  post-fence document writes with `409 fenced` without mutation, verifies erase retry
+  enqueues no duplicate evict, injects a delayed stale upsert and proves it is dropped and
+  cannot resurrect a document, then confirms final convergence. `scripts/acceptance-m2.sh`
+  and `scripts/acceptance-m3.sh` were updated to the seven-step plan and remain green.
+
+The next session starts at M5 (see §6). Do not start M5 until reading ADR-006 and the M5
 sections of `docs/implementation.md`.
 
 ## 2. Project in one paragraph
@@ -209,35 +253,44 @@ These are accepted in the ADRs. The user has explicitly closed the scope-debate 
 | M1 | Identity tombstone + fence protocol + Profile write/delete | **Done** | Post-fence write gets 409; pre-fence write is deleted |
 | M2 | Orchestrator state machine, idempotency, retries, step leases | **Done** | Duplicate request same ID; restart resumes without duplicate effects |
 | M3 | Orders anonymize + retain | **Done** | 0 residual PII; financial totals/count unchanged; retry is a no-op |
-| M4 | Search source + outbox + worker + derived index | **Next** | Index converges to 0; delayed stale upsert cannot resurrect a doc |
-| M5 | Keys + ledger + encrypted backup/restore | Pending | Unwrap fails after revocation and after key-DB restore |
+| M4 | Search source + outbox + worker + derived index | **Done** | Index converges to 0; delayed stale upsert cannot resurrect a doc |
+| M5 | Keys + ledger + encrypted backup/restore | **Next** | Unwrap fails after revocation and after key-DB restore |
 | M6 | Verifier + signed evidence + offline verify CLI | Pending | Report verifies; tampering fails; scope/limitations present |
 | M7 | Demo, README polish, randomized correctness harness, resume bullets | Pending | One-command seed → delete → evidence → restore → decrypt fails |
 
 The full milestone details, APIs, schemas, and repository layout are in
 `docs/implementation.md`. Do not duplicate them here; update this table as work lands.
 
-## 6. M3 complete and exact next step: M4
+## 6. M4 complete and exact next step: M5
 
-### M3 delivered (verified)
+### M4 delivered (verified)
 
-- `internal/orders`: explicit `READ COMMITTED` store with fence-first writes, monotonic
-  fence install, fence-locked anonymization, `anonymized_at IS NULL` retry guard, and
-  attestation counts for residual PII, retained orders, and broken references.
-- `cmd/orders`: customer upsert, order creation, fence, erase, and attestation HTTP
-  endpoints with validation and fail-closed error mapping.
-- Orchestrator steps 3 (`fence_orders`) and 6 (`anonymize_orders`) call real Orders HTTP
-  endpoints; plans have five steps at positions 1, 2, 3, 5, 6. `cmd/orchestrator` requires
-  `ORDERS_URL`, Compose supplies it, and `make integration` passes
-  `ORDERS_TEST_DATABASE_URL`.
-- Tests: real-Postgres Orders and orchestrator integration tests cover deterministic
-  fence/lock ordering, anonymization/retention, retry no-op, post-fence 409s, and the
-  five-step lifecycle; `scripts/acceptance-m2.sh` remains green with updated expectations.
+- `internal/search`: explicit `READ COMMITTED` source store with fence-first document
+  writes, monotonic versions, metadata-only upsert outbox rows, monotonic source fence
+  install, fence-locked erase with idempotent single-evict enqueue, derived index
+  upsert/evict handlers, worker claiming with `FOR UPDATE SKIP LOCKED` and
+  mark-processed-only-after-index-commit, optional substring search, and attestation
+  counts/lag.
+- `cmd/search`: document PUT, search query, fence, erase, and attestation HTTP endpoints,
+  both database readiness checks, configurable worker enablement/poll interval, and
+  graceful shutdown.
+- Orchestrator steps 4 (`fence_search`) and 7 (`evict_search`) call real Search HTTP
+  endpoints; plans have seven steps at positions 1–7. `cmd/orchestrator` requires
+  `SEARCH_URL`, Compose supplies `http://search:8084`, and `make integration` passes
+  `SEARCH_SOURCE_TEST_DATABASE_URL`/`SEARCH_INDEX_TEST_DATABASE_URL`.
+- Tests: real-Postgres Search and orchestrator integration tests cover deterministic
+  source and derived fence ordering, paused stale upsert dropped after eviction, delayed
+  stale upsert cannot resurrect, version guard, redelivery idempotency, metadata-only
+  outbox rows, post-fence 409s/erase retries/attestation, and the seven-step lifecycle.
+- `scripts/acceptance-m4.sh` verifies full convergence, metadata-only outbox, post-fence
+  409, erase retry no-op, and delayed stale-upsert rejection through Compose.
+  `scripts/acceptance-m2.sh` and `scripts/acceptance-m3.sh` remain green with updated
+  seven-step expectations.
 
-M3 clean-volume acceptance command (wipes local Compose volumes):
+M4 clean-volume acceptance command (wipes local Compose volumes):
 
 ```bash
-docker compose down -v && make up && make health && make test && make integration && ./scripts/acceptance-m3.sh && test -z "$(gofmt -l .)" && go vet ./...
+docker compose down -v && make up && make health && make test && make integration && ./scripts/acceptance-m4.sh && test -z "$(gofmt -l .)" && go vet ./...
 ```
 
 Verified 2026-12-26; step-by-step:
@@ -246,23 +299,23 @@ Verified 2026-12-26; step-by-step:
 make up                      # rebuild image, fresh Postgres, migrate, start 7 services
 make health                  # every /healthz and /readyz green
 make test                    # unit tests pass
-make integration             # real-Postgres fence/identity/profile/orders/orchestrator tests pass
-./scripts/acceptance-m3.sh   # Orders anonymization, retention, and no-op retry pass
+make integration             # real-Postgres identity/profile/orders/search/orchestrator tests pass
+./scripts/acceptance-m4.sh   # Search convergence, outbox privacy, and stale-upsert rejection pass
 gofmt -l .                   # clean
 go vet ./...                 # clean
 ```
 
-`./scripts/acceptance-m2.sh` was also verified against the same five-step stack.
+`./scripts/acceptance-m2.sh` and `./scripts/acceptance-m3.sh` were also verified against
+the same seven-step stack.
 
-### Exact next step: M4
+### Exact next step: M5
 
-Read ADR-005, `docs/implementation.md` §4.5 (Search schema), §5.4 (Search endpoints), §6
-(steps 4 `fence_search` and 7 `evict_search`), §7.1, and §9 (M4). Implement M4 only:
-Search source endpoints, outbox, index fence/eviction handlers, worker, and attestation,
-plus orchestrator steps 4 and 7 using real Search calls. Add integration tests for stale
-upsert ordering, redelivery, source write fencing, PII-free outbox events, and convergence,
-then add the Search acceptance script and wire `SEARCH_URL`/integration DSNs. Do not start
-M5 before M4 acceptance passes.
+Read ADR-006, `docs/implementation.md` §4.7 (keys schema), §5.5 (Keys endpoints), §6
+(step 8 `revoke_keys`), §7.3 (key ledger and crypto), §7.5 (backup helper), §7.6 (key DB
+restore test), §8.2, and §9 (M5). Implement M5 only: keys service, ledger-first scoped key
+revocation, local `BlobStore` and backup helper/CLI commands, key-DB backup/restore scripts
+and local secret generation, orchestrator step 8, and the keys/restore integration tests.
+Do not start M6 before M5 acceptance passes.
 
 ## 7. Things that will bite if forgotten
 
@@ -279,17 +332,18 @@ M5 before M4 acceptance passes.
 - **Orchestrator leases:** step transitions are fenced by the claimed `attempts`; stale
   workers must lose. Handlers stay idempotent because at-least-once execution is expected.
   Orchestrator integration rows use far-future timestamps so the Compose worker cannot
-  claim them.
+  claim them; Search integration tests use the same far-future clock isolation for outbox
+  events and lag.
 - **Scope discipline:** no legal holds, analytics, chaos matrix, or performance marketing.
 
 ## 8. How the next session should begin
 
-1. `git pull` and `git log --oneline` — confirm M3 commit(s) are present.
+1. `git pull` and `git log --oneline` — confirm M4 commit(s) are present.
 2. Read `AGENTS.md`, this file, `docs/architecture.md`, `docs/implementation.md`, and
-   ADR-005 (plus ADR-003 and ADR-004 for existing orchestrator/Orders behavior).
+   ADR-006 (plus ADR-003 and ADR-007 for existing orchestrator/evidence constraints).
 3. Confirm the working tree is clean and Docker is available.
-4. Run the M3 clean-volume acceptance command in §6 if baseline verification is needed.
-5. Start the M4 slice exactly as described in §6. Do not start M5 early.
+4. Run the M4 clean-volume acceptance command in §6 if baseline verification is needed.
+5. Start the M5 slice exactly as described in §6. Do not start M6 early.
 
 If the user asks a conceptual question, answer it and connect it to the relevant ADR. If
 they ask for a new feature, put it in `docs/future-work.md` unless they explicitly change
