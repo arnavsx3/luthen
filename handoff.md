@@ -1,10 +1,10 @@
 # Handoff
 
-**Last updated:** 2026-12-25
+**Last updated:** 2026-12-26
 **Repository:** https://github.com/arnavsx3/luthen
 **Branch:** `main`
-**Current milestone:** **M2 complete** — orchestrator state machine, idempotency, leases/retries, forward recovery, status/evidence endpoints, and steps 1, 2, 5 verified; **M3 is next**
-**Remote:** `origin` is linked; M0 and M1 commits are pushed to `main` (M2 commit local until pushed).
+**Current milestone:** **M3 complete** — Orders anonymization and retention, fence/erase/attestation endpoints, and orchestrator steps 1, 2, 3, 5, 6 verified; **M4 is next**
+**Remote:** `origin` is linked; M0–M3 commits are pushed to `main`.
 
 This file is the first thing to read after `AGENTS.md`. It records what actually exists,
 what was decided, and exactly what the next session should do. Keep it short enough to read
@@ -103,7 +103,34 @@ exist and are covered by real-Postgres integration tests:
   while non-terminal, waits for completion, verifies ordered steps, evidence 409, exactly
   one tombstone, no profile, and CLI status output.
 
-The next session starts at M3 (see §6). Do not start M3 until reading ADR-004 and the M3
+**M3 is complete.** Orders anonymizes PII while retaining financial rows, and the
+orchestrator runs five real steps:
+
+- `internal/orders`: `PUT /v1/customers/{user_id}` and `POST /v1/orders` use explicit
+  `READ COMMITTED` transactions with `fence.AcquireForWrite` first (`409 fenced`, failing
+  closed on missing fence rows; `409 customer_not_found` when the customer row is absent).
+  `POST /internal/v1/users/{user_id}/fence` is the monotonic fence upsert;
+  `POST .../erase` locks the fence `FOR UPDATE` first, nulls customer PII with the
+  `anonymized_at IS NULL` guard, nulls order shipping PII, and retains customer/order rows,
+  IDs, financial columns, and FK links; retries are no-ops. `GET .../attestation` reports
+  residual PII, retained orders, broken references, and `checked_at`. `cmd/orders` wires
+  these routes.
+- `internal/orchestrator`: real Orders clients and registered steps 3 (`fence_orders`) and
+  6 (`anonymize_orders`); request plans now contain five steps at positions 1, 2, 3, 5, 6.
+  `cmd/orchestrator` requires `ORDERS_URL` and Compose sets `ORDERS_URL: http://orders:8083`.
+- Tests: Orders handler validation plus real-Postgres integration coverage for fence-before-
+  write ordering, held pre-fence customer/order writes blocking fence then being anonymized,
+  post-fence 409s without mutation, wrong-epoch rejection, financial signature/count
+  preservation, FK/reference integrity, attestation counts, and `anonymized_at` no-op retry.
+  Orchestrator integration tests cover the five-step lifecycle and real Orders effects;
+  `make integration` passes `ORDERS_TEST_DATABASE_URL`.
+- `scripts/acceptance-m3.sh` seeds the demo user, runs a deletion request through Compose,
+  and verifies retained order rows with unchanged financial fields/counts/FKs, all customer
+  and shipping PII nulled, attestation residual PII 0 and broken references 0, erase retry
+  leaving `anonymized_at` and financials unchanged, and post-fence writes returning
+  `409 fenced`. `scripts/acceptance-m2.sh` expectations were updated to the five-step plan.
+
+The next session starts at M4 (see §6). Do not start M4 until reading ADR-005 and the M4
 sections of `docs/implementation.md`.
 
 ## 2. Project in one paragraph
@@ -181,8 +208,8 @@ These are accepted in the ADRs. The user has explicitly closed the scope-debate 
 | M0 | Go module, Compose, Postgres DBs/roles, migrations, health checks, Makefile, seed | **Done** | `make up` healthy; `make migrate` clean-volume idempotent; `make seed` rerunnable; `make test` and `go vet ./...` pass |
 | M1 | Identity tombstone + fence protocol + Profile write/delete | **Done** | Post-fence write gets 409; pre-fence write is deleted |
 | M2 | Orchestrator state machine, idempotency, retries, step leases | **Done** | Duplicate request same ID; restart resumes without duplicate effects |
-| M3 | Orders anonymize + retain | **Next** | 0 residual PII; financial totals/count unchanged; retry is a no-op |
-| M4 | Search source + outbox + worker + derived index | Pending | Index converges to 0; delayed stale upsert cannot resurrect a doc |
+| M3 | Orders anonymize + retain | **Done** | 0 residual PII; financial totals/count unchanged; retry is a no-op |
+| M4 | Search source + outbox + worker + derived index | **Next** | Index converges to 0; delayed stale upsert cannot resurrect a doc |
 | M5 | Keys + ledger + encrypted backup/restore | Pending | Unwrap fails after revocation and after key-DB restore |
 | M6 | Verifier + signed evidence + offline verify CLI | Pending | Report verifies; tampering fails; scope/limitations present |
 | M7 | Demo, README polish, randomized correctness harness, resume bullets | Pending | One-command seed → delete → evidence → restore → decrypt fails |
@@ -190,48 +217,52 @@ These are accepted in the ADRs. The user has explicitly closed the scope-debate 
 The full milestone details, APIs, schemas, and repository layout are in
 `docs/implementation.md`. Do not duplicate them here; update this table as work lands.
 
-## 6. M2 complete and exact next step: M3
+## 6. M3 complete and exact next step: M4
 
-### M2 delivered (verified)
+### M3 delivered (verified)
 
-- `internal/orchestrator`: request creation/idempotency, status/evidence endpoints, step
-  worker with `FOR UPDATE SKIP LOCKED` leases, attempts-fenced transitions, retry
-  classification/backoff/cap, and real Identity/Profile step clients for positions 1, 2,
-  and 5. Test hooks (`Clock`, `AfterStepEffect`, injectable HTTP client) stay off in
-  production wiring.
-- `cmd/orchestrator` runs the worker and HTTP API with graceful shutdown; Compose passes
-  `IDENTITY_URL`, `PROFILE_URL`, and `ORCH_*` tuning envs.
-- `cmd/luthen` has minimal `request` and `status`; `scripts/acceptance-m2.sh` proves
-  duplicate-key idempotency and stop/restart forward recovery against Compose.
-- `make integration` includes real-Postgres orchestrator tests with deterministic
-  controlled-clock lease/retry coverage and no sleep-based race ordering.
+- `internal/orders`: explicit `READ COMMITTED` store with fence-first writes, monotonic
+  fence install, fence-locked anonymization, `anonymized_at IS NULL` retry guard, and
+  attestation counts for residual PII, retained orders, and broken references.
+- `cmd/orders`: customer upsert, order creation, fence, erase, and attestation HTTP
+  endpoints with validation and fail-closed error mapping.
+- Orchestrator steps 3 (`fence_orders`) and 6 (`anonymize_orders`) call real Orders HTTP
+  endpoints; plans have five steps at positions 1, 2, 3, 5, 6. `cmd/orchestrator` requires
+  `ORDERS_URL`, Compose supplies it, and `make integration` passes
+  `ORDERS_TEST_DATABASE_URL`.
+- Tests: real-Postgres Orders and orchestrator integration tests cover deterministic
+  fence/lock ordering, anonymization/retention, retry no-op, post-fence 409s, and the
+  five-step lifecycle; `scripts/acceptance-m2.sh` remains green with updated expectations.
 
-M2 clean-volume acceptance command (wipes local Compose volumes):
+M3 clean-volume acceptance command (wipes local Compose volumes):
 
 ```bash
-docker compose down -v && make up && make health && make test && make integration && ./scripts/acceptance-m2.sh && test -z "$(gofmt -l .)" && go vet ./...
+docker compose down -v && make up && make health && make test && make integration && ./scripts/acceptance-m3.sh && test -z "$(gofmt -l .)" && go vet ./...
 ```
 
-Verified 2026-12-25; step-by-step:
+Verified 2026-12-26; step-by-step:
 
 ```text
 make up                      # rebuild image, fresh Postgres, migrate, start 7 services
 make health                  # every /healthz and /readyz green
 make test                    # unit tests pass
-make integration             # real-Postgres orchestrator/Identity/Profile tests pass
-./scripts/acceptance-m2.sh   # duplicate key + stop/restart recovery pass
+make integration             # real-Postgres fence/identity/profile/orders/orchestrator tests pass
+./scripts/acceptance-m3.sh   # Orders anonymization, retention, and no-op retry pass
 gofmt -l .                   # clean
 go vet ./...                 # clean
 ```
 
-### Exact next step: M3
+`./scripts/acceptance-m2.sh` was also verified against the same five-step stack.
 
-Read ADR-004, `docs/implementation.md` §4 (Orders schema), §5 (Orders endpoints), §6
-(steps 3 `fence_orders` and 6 `anonymize_orders`), §7.1, and §9 (M3). Implement M3 only:
-Orders service write endpoints (customer, order), fence/erase/attestation endpoints, and
-orchestrator steps 3 and 6 using real Orders calls. Add integration and acceptance tests
-proving PII removal, financial fields/counts unchanged, and retry no-op via
-`anonymized_at`. Do not start M4 before M3 acceptance passes.
+### Exact next step: M4
+
+Read ADR-005, `docs/implementation.md` §4.5 (Search schema), §5.4 (Search endpoints), §6
+(steps 4 `fence_search` and 7 `evict_search`), §7.1, and §9 (M4). Implement M4 only:
+Search source endpoints, outbox, index fence/eviction handlers, worker, and attestation,
+plus orchestrator steps 4 and 7 using real Search calls. Add integration tests for stale
+upsert ordering, redelivery, source write fencing, PII-free outbox events, and convergence,
+then add the Search acceptance script and wire `SEARCH_URL`/integration DSNs. Do not start
+M5 before M4 acceptance passes.
 
 ## 7. Things that will bite if forgotten
 
@@ -253,12 +284,12 @@ proving PII removal, financial fields/counts unchanged, and retry no-op via
 
 ## 8. How the next session should begin
 
-1. `git pull` and `git log --oneline` — confirm M2 commit(s) are present.
+1. `git pull` and `git log --oneline` — confirm M3 commit(s) are present.
 2. Read `AGENTS.md`, this file, `docs/architecture.md`, `docs/implementation.md`, and
-   ADR-004 (plus ADR-003 for the existing orchestrator state machine).
+   ADR-005 (plus ADR-003 and ADR-004 for existing orchestrator/Orders behavior).
 3. Confirm the working tree is clean and Docker is available.
-4. Run the M2 clean-volume acceptance command in §6 if baseline verification is needed.
-5. Start the M3 slice exactly as described in §6. Do not start M4 early.
+4. Run the M3 clean-volume acceptance command in §6 if baseline verification is needed.
+5. Start the M4 slice exactly as described in §6. Do not start M5 early.
 
 If the user asks a conceptual question, answer it and connect it to the relevant ADR. If
 they ask for a new feature, put it in `docs/future-work.md` unless they explicitly change

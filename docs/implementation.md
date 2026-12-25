@@ -1,6 +1,6 @@
 # Implementation guide
 
-**Status:** design accepted; **M2 complete** (orchestrator state machine and steps 1, 2, 5). M3 is next.
+**Status:** design accepted; **M3 complete** (Orders anonymize + retain, orchestrator steps 1, 2, 3, 5, 6). M4 is next.
 **Audience:** whoever is building the next milestone.
 **Read first:** [Architecture](architecture.md) and [AGENTS.md](../AGENTS.md). The ADRs are
 linked throughout.
@@ -896,7 +896,7 @@ gets 409; a write held before fence and committed is deleted.
 orchestrator (or expiring a lease) resumes a non-terminal request without duplicate
 effects.
 
-### M3 — Orders anonymize + retain
+### M3 — Orders anonymize + retain (complete)
 
 **ADR:** [004](adr/004-deletion-semantics.md) · **Depends on:** M2
 
