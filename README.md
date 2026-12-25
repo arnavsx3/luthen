@@ -6,9 +6,10 @@ Luthen is a distributed data deletion orchestrator. One request deletes or anony
 
 Named after Luthen Rael from *Andor* — a spymaster who erases identities and keeps the receipts.
 
-**Status:** M3 complete — Orders anonymization and retention, fence/erase/attestation
-endpoints, and orchestrator steps 1, 2, 3, 5, 6 are verified. M4 (Search source,
-outbox, worker, and derived index) is next.
+**Status:** M4 complete — Search source, metadata-only outbox, derived index with its own
+fence, worker, and orchestrator steps 4 (`fence_search`) and 7 (`evict_search`) are
+verified alongside all prior steps. M5 (Keys, revocation ledger, and encrypted
+backup/restore) is next.
 
 ## Why
 
@@ -110,7 +111,7 @@ make health    # check /healthz and /readyz on all seven services
 make seed      # reset and insert the synthetic demo fixture
 make test
 make integration
-./scripts/acceptance-m3.sh
+./scripts/acceptance-m4.sh
 go vet ./...
 ```
 
