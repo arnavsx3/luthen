@@ -1,0 +1,547 @@
+//go:build integration
+
+package orchestrator
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/arnavsx3/luthen/internal/api"
+	"github.com/arnavsx3/luthen/internal/identity"
+	"github.com/arnavsx3/luthen/internal/profile"
+	"github.com/arnavsx3/luthen/internal/testutil"
+)
+
+type fakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newFakeClock() *fakeClock {
+	// A far-future clock keeps the Compose orchestrator's wall-clock worker from
+	// claiming test rows while these tests drive RunOnce directly.
+	return &fakeClock{now: time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC)}
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+}
+
+type orchestratorTestEnv struct {
+	orchPool       *pgxpool.Pool
+	identityPool   *pgxpool.Pool
+	profilePool    *pgxpool.Pool
+	identityServer *httptest.Server
+	profileServer  *httptest.Server
+	clock          *fakeClock
+}
+
+func newOrchestratorTestEnv(t *testing.T) *orchestratorTestEnv {
+	t.Helper()
+	testClockStart := time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC)
+	env := &orchestratorTestEnv{
+		orchPool:     testutil.OpenPool(t, "ORCHESTRATOR_TEST_DATABASE_URL", "orchestrator"),
+		identityPool: testutil.OpenPool(t, "IDENTITY_TEST_DATABASE_URL", "identity"),
+		profilePool:  testutil.OpenPool(t, "PROFILE_TEST_DATABASE_URL", "profile"),
+		clock:        newFakeClock(),
+	}
+	// Remove rows left by earlier integration runs. Real requests use wall-clock
+	// timestamps and are never this far in the future.
+	if _, err := env.orchPool.Exec(context.Background(),
+		`DELETE FROM deletion_requests WHERE created_at >= $1`, testClockStart); err != nil {
+		t.Fatalf("clean prior orchestrator test rows: %v", err)
+	}
+	env.identityServer = newIdentityTestServer(t, env.identityPool)
+	env.profileServer = newProfileTestServer(t, env.profilePool)
+	return env
+}
+
+func newIdentityTestServer(t *testing.T, pool *pgxpool.Pool) *httptest.Server {
+	t.Helper()
+	mux := api.NewMux(testutil.DiscardLogger(), "identity",
+		api.DatabaseCheck("identity", pool, "tombstones"),
+	)
+	identity.NewService(pool, testutil.DiscardLogger()).Register(mux)
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	return server
+}
+
+func newProfileTestServer(t *testing.T, pool *pgxpool.Pool) *httptest.Server {
+	t.Helper()
+	mux := api.NewMux(testutil.DiscardLogger(), "profile",
+		api.DatabaseCheck("profile", pool, "profiles"),
+	)
+	profile.NewService(pool, testutil.DiscardLogger()).Register(mux)
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	return server
+}
+
+func (e *orchestratorTestEnv) newOrchestrator(t *testing.T, configure func(*Config)) (*Orchestrator, *httptest.Server) {
+	t.Helper()
+	cfg := Config{
+		IdentityURL: e.identityServer.URL,
+		ProfileURL:  e.profileServer.URL,
+		Clock:       e.clock,
+	}
+	if configure != nil {
+		configure(&cfg)
+	}
+	orch, err := New(e.orchPool, cfg, testutil.DiscardLogger())
+	if err != nil {
+		t.Fatalf("new orchestrator: %v", err)
+	}
+	mux := api.NewMux(testutil.DiscardLogger(), "orchestrator",
+		api.DatabaseCheck("orchestrator", e.orchPool, "deletion_requests"),
+	)
+	orch.Register(mux)
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	return orch, server
+}
+
+type apiResult struct {
+	Status int
+	Body   []byte
+}
+
+func doJSONRequest(ctx context.Context, client *http.Client, method, target string, headers map[string]string, body any) (apiResult, error) {
+	var reader io.Reader
+	if body != nil {
+		encoded, err := json.Marshal(body)
+		if err != nil {
+			return apiResult{}, err
+		}
+		reader = bytes.NewReader(encoded)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, target, reader)
+	if err != nil {
+		return apiResult{}, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	for key, value := range headers {
+		req.Header.Set(key, value)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return apiResult{}, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return apiResult{}, err
+	}
+	return apiResult{Status: resp.StatusCode, Body: data}, nil
+}
+
+func mustDoTestJSON(t *testing.T, client *http.Client, ctx context.Context, method, target string, headers map[string]string, body any) apiResult {
+	t.Helper()
+	result, err := doJSONRequest(ctx, client, method, target, headers, body)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, target, err)
+	}
+	return result
+}
+
+func decodeErrorPayload(t *testing.T, body []byte) (code string, details map[string]any) {
+	t.Helper()
+	var payload api.ErrorResponse
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatalf("decode error response %q: %v", body, err)
+	}
+	if mapped, ok := payload.Error.Details.(map[string]any); ok {
+		details = mapped
+	}
+	return payload.Error.Code, details
+}
+
+type testStatusResponse struct {
+	RequestID         string             `json:"request_id"`
+	UserID            string             `json:"user_id"`
+	Status            string             `json:"status"`
+	TombstoneEpoch    *int64             `json:"tombstone_epoch"`
+	CreatedAt         time.Time          `json:"created_at"`
+	UpdatedAt         time.Time          `json:"updated_at"`
+	CompletedAt       *time.Time         `json:"completed_at"`
+	LastError         *string            `json:"last_error"`
+	Steps             []testStepResponse `json:"steps"`
+	EvidenceAvailable bool               `json:"evidence_available"`
+}
+
+type testStepResponse struct {
+	Name      string  `json:"name"`
+	Position  int     `json:"position"`
+	Status    string  `json:"status"`
+	Attempts  int     `json:"attempts"`
+	LastError *string `json:"last_error"`
+}
+
+func getTestStatus(t *testing.T, client *http.Client, ctx context.Context, baseURL, requestID string) testStatusResponse {
+	t.Helper()
+	result := mustDoTestJSON(t, client, ctx, http.MethodGet, baseURL+"/v1/deletion-requests/"+requestID, nil, nil)
+	if result.Status != http.StatusOK {
+		t.Fatalf("GET status = %d, want 200; body=%s", result.Status, result.Body)
+	}
+	var view testStatusResponse
+	if err := json.Unmarshal(result.Body, &view); err != nil {
+		t.Fatalf("decode status: %v", err)
+	}
+	return view
+}
+
+func seedProfile(t *testing.T, env *orchestratorTestEnv, userID pgtype.UUID) {
+	t.Helper()
+	result := mustDoTestJSON(t, env.profileServer.Client(), context.Background(), http.MethodPut,
+		env.profileServer.URL+"/v1/profiles/"+userID.String(), nil, map[string]any{
+			"email":     "synthetic.user@example.test",
+			"full_name": "Synthetic User",
+			"bio":       "synthetic test fixture",
+		})
+	if result.Status != http.StatusOK {
+		t.Fatalf("seed profile status = %d, want 200; body=%s", result.Status, result.Body)
+	}
+}
+
+func seedSession(t *testing.T, env *orchestratorTestEnv, userID pgtype.UUID) {
+	t.Helper()
+	result := mustDoTestJSON(t, env.identityServer.Client(), context.Background(), http.MethodPost,
+		env.identityServer.URL+"/v1/sessions", nil, map[string]string{"user_id": userID.String()})
+	if result.Status != http.StatusCreated {
+		t.Fatalf("seed session status = %d, want 201; body=%s", result.Status, result.Body)
+	}
+}
+
+func createTestRequest(t *testing.T, client *http.Client, ctx context.Context, baseURL, key string, userID pgtype.UUID) createResponse {
+	t.Helper()
+	result := mustDoTestJSON(t, client, ctx, http.MethodPost, baseURL+"/v1/deletion-requests",
+		map[string]string{"Idempotency-Key": key},
+		map[string]string{"user_id": userID.String()})
+	if result.Status != http.StatusAccepted {
+		t.Fatalf("create request status = %d, want 202; body=%s", result.Status, result.Body)
+	}
+	var created createResponse
+	if err := json.Unmarshal(result.Body, &created); err != nil {
+		t.Fatalf("decode create response: %v", err)
+	}
+	if !created.RequestID.Valid {
+		t.Fatalf("create response missing request_id: %s", result.Body)
+	}
+	return created
+}
+
+func TestOrchestratorRequestLifecycleAndIdempotency(t *testing.T) {
+	env := newOrchestratorTestEnv(t)
+	orch, server := env.newOrchestrator(t, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	userID := testutil.MustUUID(t)
+	otherUser := testutil.MustUUID(t)
+	key := "lifecycle-" + testutil.MustUUID(t).String()
+	seedProfile(t, env, userID)
+	seedSession(t, env, userID)
+
+	created := createTestRequest(t, server.Client(), ctx, server.URL, key, userID)
+
+	// Duplicate key, same user returns the same request ID.
+	duplicate := mustDoTestJSON(t, server.Client(), ctx, http.MethodPost, server.URL+"/v1/deletion-requests",
+		map[string]string{"Idempotency-Key": key},
+		map[string]string{"user_id": userID.String()})
+	if duplicate.Status != http.StatusAccepted {
+		t.Fatalf("duplicate create status = %d, want 202; body=%s", duplicate.Status, duplicate.Body)
+	}
+	var duplicateResp createResponse
+	if err := json.Unmarshal(duplicate.Body, &duplicateResp); err != nil {
+		t.Fatalf("decode duplicate response: %v", err)
+	}
+	if duplicateResp.RequestID != created.RequestID || duplicateResp.Status != RequestPending {
+		t.Fatalf("duplicate response = %+v, want request %s pending", duplicateResp, created.RequestID.String())
+	}
+
+	// Same key with another user is a conflict.
+	conflict := mustDoTestJSON(t, server.Client(), ctx, http.MethodPost, server.URL+"/v1/deletion-requests",
+		map[string]string{"Idempotency-Key": key},
+		map[string]string{"user_id": otherUser.String()})
+	if conflict.Status != http.StatusConflict {
+		t.Fatalf("key conflict status = %d, want 409; body=%s", conflict.Status, conflict.Body)
+	}
+	if code, _ := decodeErrorPayload(t, conflict.Body); code != "idempotency_conflict" {
+		t.Fatalf("key conflict code = %q, want idempotency_conflict", code)
+	}
+
+	// A different key while the user has an active request is blocked.
+	activeConflict := mustDoTestJSON(t, server.Client(), ctx, http.MethodPost, server.URL+"/v1/deletion-requests",
+		map[string]string{"Idempotency-Key": "other-" + testutil.MustUUID(t).String()},
+		map[string]string{"user_id": userID.String()})
+	if activeConflict.Status != http.StatusConflict {
+		t.Fatalf("active conflict status = %d, want 409; body=%s", activeConflict.Status, activeConflict.Body)
+	}
+	code, details := decodeErrorPayload(t, activeConflict.Body)
+	if code != "request_in_progress" {
+		t.Fatalf("active conflict code = %q, want request_in_progress", code)
+	}
+	if details["request_id"] != created.RequestID.String() {
+		t.Fatalf("active conflict details = %+v, want request_id %s", details, created.RequestID.String())
+	}
+
+	status := getTestStatus(t, server.Client(), ctx, server.URL, created.RequestID.String())
+	if status.Status != RequestPending || status.TombstoneEpoch != nil || status.CompletedAt != nil ||
+		status.LastError != nil || status.EvidenceAvailable {
+		t.Fatalf("initial status = %+v", status)
+	}
+	if len(status.Steps) != 3 {
+		t.Fatalf("initial steps = %+v, want 3 M2 steps", status.Steps)
+	}
+	wantSteps := []struct {
+		name     string
+		position int
+	}{
+		{"tombstone_identity", 1},
+		{"fence_profile", 2},
+		{"delete_profile", 5},
+	}
+	for i, want := range wantSteps {
+		step := status.Steps[i]
+		if step.Name != want.name || step.Position != want.position || step.Status != StepPending || step.Attempts != 0 {
+			t.Fatalf("step %d = %+v, want %+v pending", i, step, want)
+		}
+	}
+
+	evidence := mustDoTestJSON(t, server.Client(), ctx, http.MethodGet,
+		server.URL+"/v1/deletion-requests/"+created.RequestID.String()+"/evidence", nil, nil)
+	if evidence.Status != http.StatusConflict {
+		t.Fatalf("early evidence status = %d, want 409; body=%s", evidence.Status, evidence.Body)
+	}
+	if code, _ := decodeErrorPayload(t, evidence.Body); code != "evidence_not_ready" {
+		t.Fatalf("early evidence code = %q, want evidence_not_ready", code)
+	}
+
+	unknown := mustDoTestJSON(t, server.Client(), ctx, http.MethodGet,
+		server.URL+"/v1/deletion-requests/"+testutil.MustUUID(t).String(), nil, nil)
+	if unknown.Status != http.StatusNotFound {
+		t.Fatalf("unknown request status = %d, want 404; body=%s", unknown.Status, unknown.Body)
+	}
+	if code, _ := decodeErrorPayload(t, unknown.Body); code != "not_found" {
+		t.Fatalf("unknown request code = %q, want not_found", code)
+	}
+
+	// Step 1: Identity tombstone and session revocation.
+	didWork, err := orch.RunOnce(ctx)
+	if err != nil || !didWork {
+		t.Fatalf("RunOnce step 1 = (%t, %v), want (true, nil)", didWork, err)
+	}
+	var tombstoneEpoch int64
+	if err := env.identityPool.QueryRow(ctx, `
+		SELECT epoch FROM tombstones WHERE user_id = $1
+	`, userID).Scan(&tombstoneEpoch); err != nil {
+		t.Fatalf("read identity tombstone: %v", err)
+	}
+	if tombstoneEpoch != 1 {
+		t.Fatalf("tombstone epoch = %d, want 1", tombstoneEpoch)
+	}
+	var activeSessions int64
+	if err := env.identityPool.QueryRow(ctx, `
+		SELECT count(*) FROM sessions WHERE user_id = $1 AND revoked_at IS NULL
+	`, userID).Scan(&activeSessions); err != nil {
+		t.Fatalf("count active sessions: %v", err)
+	}
+	if activeSessions != 0 {
+		t.Fatalf("active sessions after tombstone step = %d, want 0", activeSessions)
+	}
+	status = getTestStatus(t, server.Client(), ctx, server.URL, created.RequestID.String())
+	if status.Status != RequestRunning || status.TombstoneEpoch == nil || *status.TombstoneEpoch != 1 ||
+		status.Steps[0].Status != StepDone || status.Steps[1].Status != StepPending || status.Steps[2].Status != StepPending {
+		t.Fatalf("status after step 1 = %+v", status)
+	}
+
+	// Step 2: Profile fence; post-fence writes are rejected.
+	didWork, err = orch.RunOnce(ctx)
+	if err != nil || !didWork {
+		t.Fatalf("RunOnce step 2 = (%t, %v), want (true, nil)", didWork, err)
+	}
+	var fenceStatus string
+	var fenceEpoch int64
+	if err := env.profilePool.QueryRow(ctx, `
+		SELECT status, epoch FROM user_fence WHERE user_id = $1
+	`, userID).Scan(&fenceStatus, &fenceEpoch); err != nil {
+		t.Fatalf("read profile fence: %v", err)
+	}
+	if fenceStatus != "fenced" || fenceEpoch != 1 {
+		t.Fatalf("profile fence = (%q, %d), want (fenced, 1)", fenceStatus, fenceEpoch)
+	}
+	profileRead := mustDoTestJSON(t, env.profileServer.Client(), ctx, http.MethodGet,
+		env.profileServer.URL+"/v1/profiles/"+userID.String(), nil, nil)
+	if profileRead.Status != http.StatusOK {
+		t.Fatalf("profile before erase status = %d, want 200; body=%s", profileRead.Status, profileRead.Body)
+	}
+	postFenceUse := mustDoTestJSON(t, env.profileServer.Client(), ctx, http.MethodPut,
+		env.profileServer.URL+"/v1/profiles/"+userID.String(), nil, map[string]any{
+			"email":     "blocked@example.test",
+			"full_name": "Blocked",
+		})
+	if postFenceUse.Status != http.StatusConflict {
+		t.Fatalf("post-fence profile write status = %d, want 409; body=%s", postFenceUse.Status, postFenceUse.Body)
+	}
+
+	// Step 3: Profile hard delete completes the request.
+	didWork, err = orch.RunOnce(ctx)
+	if err != nil || !didWork {
+		t.Fatalf("RunOnce step 3 = (%t, %v), want (true, nil)", didWork, err)
+	}
+	status = getTestStatus(t, server.Client(), ctx, server.URL, created.RequestID.String())
+	if status.Status != RequestCompleted || status.CompletedAt == nil || status.LastError != nil ||
+		status.EvidenceAvailable || status.TombstoneEpoch == nil || *status.TombstoneEpoch != 1 {
+		t.Fatalf("completed status = %+v", status)
+	}
+	for i, step := range status.Steps {
+		if step.Status != StepDone || step.Attempts != 1 || step.LastError != nil {
+			t.Fatalf("completed step %d = %+v", i, step)
+		}
+	}
+	profileRead = mustDoTestJSON(t, env.profileServer.Client(), ctx, http.MethodGet,
+		env.profileServer.URL+"/v1/profiles/"+userID.String(), nil, nil)
+	if profileRead.Status != http.StatusNotFound {
+		t.Fatalf("profile after erase status = %d, want 404; body=%s", profileRead.Status, profileRead.Body)
+	}
+	attestation := mustDoTestJSON(t, env.profileServer.Client(), ctx, http.MethodGet,
+		env.profileServer.URL+"/internal/v1/users/"+userID.String()+"/attestation", nil, nil)
+	if attestation.Status != http.StatusOK {
+		t.Fatalf("attestation status = %d, want 200; body=%s", attestation.Status, attestation.Body)
+	}
+	var attestationBody struct {
+		ResidualPII int64 `json:"residual_pii"`
+	}
+	if err := json.Unmarshal(attestation.Body, &attestationBody); err != nil {
+		t.Fatalf("decode attestation: %v", err)
+	}
+	if attestationBody.ResidualPII != 0 {
+		t.Fatalf("profile residual_pii = %d, want 0", attestationBody.ResidualPII)
+	}
+
+	// No further work is runnable for a completed request.
+	didWork, err = orch.RunOnce(ctx)
+	if err != nil || didWork {
+		t.Fatalf("RunOnce after completion = (%t, %v), want (false, nil)", didWork, err)
+	}
+
+	// Evidence is served byte-for-byte when stored (M6 signs/stores real evidence).
+	rawEnvelope := []byte("{\n  \"payload_b64\" : \"abc\",\n  \"signature_b64\":\"def\",\n  \"key_id\":\"test-key\"\n}\n")
+	if _, err := env.orchPool.Exec(ctx, `
+		INSERT INTO evidence_reports (request_id, envelope) VALUES ($1, $2)
+	`, created.RequestID, rawEnvelope); err != nil {
+		t.Fatalf("insert evidence report: %v", err)
+	}
+	status = getTestStatus(t, server.Client(), ctx, server.URL, created.RequestID.String())
+	if !status.EvidenceAvailable {
+		t.Fatalf("status after evidence insert = %+v, want evidence_available true", status)
+	}
+	evidence = mustDoTestJSON(t, server.Client(), ctx, http.MethodGet,
+		server.URL+"/v1/deletion-requests/"+created.RequestID.String()+"/evidence", nil, nil)
+	if evidence.Status != http.StatusOK {
+		t.Fatalf("evidence status = %d, want 200; body=%s", evidence.Status, evidence.Body)
+	}
+	if !bytes.Equal(evidence.Body, rawEnvelope) {
+		t.Fatalf("evidence body = %q, want exact %q", evidence.Body, rawEnvelope)
+	}
+
+	// Replaying the completed key returns the same request ID and status.
+	replay := mustDoTestJSON(t, server.Client(), ctx, http.MethodPost, server.URL+"/v1/deletion-requests",
+		map[string]string{"Idempotency-Key": key},
+		map[string]string{"user_id": userID.String()})
+	if replay.Status != http.StatusAccepted {
+		t.Fatalf("completed replay status = %d, want 202; body=%s", replay.Status, replay.Body)
+	}
+	var replayResp createResponse
+	if err := json.Unmarshal(replay.Body, &replayResp); err != nil {
+		t.Fatalf("decode replay: %v", err)
+	}
+	if replayResp.RequestID != created.RequestID || replayResp.Status != RequestCompleted {
+		t.Fatalf("completed replay = %+v, want same ID completed", replayResp)
+	}
+
+	// After completion, a new key may start a new request.
+	newReq := createTestRequest(t, server.Client(), ctx, server.URL,
+		"after-complete-"+testutil.MustUUID(t).String(), userID)
+	if newReq.RequestID == created.RequestID || newReq.Status != RequestPending {
+		t.Fatalf("new request after completion = %+v", newReq)
+	}
+}
+
+func TestOrchestratorRejectsInvalidRequests(t *testing.T) {
+	env := newOrchestratorTestEnv(t)
+	_, server := env.newOrchestrator(t, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	userID := testutil.MustUUID(t).String()
+
+	cases := []struct {
+		name    string
+		headers map[string]string
+		body    string
+	}{
+		{name: "missing idempotency key", body: `{"user_id":"` + userID + `"}`},
+		{name: "blank idempotency key", headers: map[string]string{"Idempotency-Key": "   "}, body: `{"user_id":"` + userID + `"}`},
+		{name: "too long idempotency key", headers: map[string]string{"Idempotency-Key": strings.Repeat("k", 129)}, body: `{"user_id":"` + userID + `"}`},
+		{name: "invalid json", headers: map[string]string{"Idempotency-Key": "k"}, body: `{`},
+		{name: "unknown field", headers: map[string]string{"Idempotency-Key": "k"}, body: `{"user_id":"` + userID + `","extra":true}`},
+		{name: "missing user", headers: map[string]string{"Idempotency-Key": "k"}, body: `{}`},
+		{name: "invalid user uuid", headers: map[string]string{"Idempotency-Key": "k"}, body: `{"user_id":"not-a-uuid"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/v1/deletion-requests", strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+			resp, err := server.Client().Do(req)
+			if err != nil {
+				t.Fatalf("POST invalid request: %v", err)
+			}
+			defer resp.Body.Close()
+			body, _ := io.ReadAll(resp.Body)
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400; body=%s", resp.StatusCode, body)
+			}
+			if code, _ := decodeErrorPayload(t, body); code != "invalid_request" {
+				t.Fatalf("error code = %q, want invalid_request", code)
+			}
+		})
+	}
+
+	invalidID := mustDoTestJSON(t, server.Client(), ctx, http.MethodGet,
+		server.URL+"/v1/deletion-requests/not-a-uuid", nil, nil)
+	if invalidID.Status != http.StatusBadRequest {
+		t.Fatalf("invalid request id status = %d, want 400; body=%s", invalidID.Status, invalidID.Body)
+	}
+	unknownEvidence := mustDoTestJSON(t, server.Client(), ctx, http.MethodGet,
+		server.URL+"/v1/deletion-requests/"+testutil.MustUUID(t).String()+"/evidence", nil, nil)
+	if unknownEvidence.Status != http.StatusNotFound {
+		t.Fatalf("unknown evidence status = %d, want 404; body=%s", unknownEvidence.Status, unknownEvidence.Body)
+	}
+}
