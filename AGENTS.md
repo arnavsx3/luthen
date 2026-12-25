@@ -186,6 +186,12 @@ Use Conventional Commits, imperative lowercase summaries, no trailing period:
 Rules:
 
 - One logical change per commit. Keep commits buildable when code exists.
+- Commit in small, reviewable slices; do not batch a whole milestone into one commit.
+  Split large features by layer (types/store, clients, worker/API, binary wiring, CLI,
+  tests, acceptance script, docs) and split large test files by test group when practical.
+- Push after every verified commit. Run the relevant build/tests before pushing; do not
+  leave a stack of local commits unpushed. If a pushed slice needs correction, add a
+  small `fix(...)` commit and push it immediately.
 - Do not use a handoff-specific commit scope such as `docs(handoff):`; fold handoff updates
   into the normal milestone commit (or an unscoped `docs:` commit).
 - Do not commit `.env`, keys, database volumes, binaries, coverage files, or downloaded data.
