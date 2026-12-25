@@ -6,12 +6,15 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/arnavsx3/luthen/internal/api"
 	"github.com/arnavsx3/luthen/internal/config"
+	"github.com/arnavsx3/luthen/internal/search"
 )
 
 func main() {
@@ -31,6 +34,14 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	workerEnabled, err := envBool("WORKER_ENABLED", true)
+	if err != nil {
+		return err
+	}
+	pollInterval, err := envDuration("WORKER_POLL_INTERVAL", 200*time.Millisecond)
+	if err != nil {
+		return err
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -46,9 +57,47 @@ func run(logger *slog.Logger) error {
 	}
 	defer indexPool.Close()
 
+	svc := search.NewService(sourcePool, indexPool, logger)
 	mux := api.NewMux(logger, "search",
 		api.DatabaseCheck("search_source", sourcePool, "documents"),
 		api.DatabaseCheck("search_index", indexPool, "documents"),
 	)
-	return api.Run(ctx, logger, config.ListenAddr("8084"), mux)
+	svc.Register(mux)
+
+	workerCtx, cancelWorker := context.WithCancel(ctx)
+	defer cancelWorker()
+	workerDone := make(chan struct{})
+	if workerEnabled {
+		go func() {
+			defer close(workerDone)
+			if err := svc.RunWorker(workerCtx, pollInterval); err != nil {
+				logger.Error("search worker stopped", "error", err)
+			}
+		}()
+	} else {
+		close(workerDone)
+	}
+
+	runErr := api.Run(ctx, logger, config.ListenAddr("8084"), mux)
+	cancelWorker()
+	<-workerDone
+	return runErr
+}
+
+func envBool(key string, fallback bool) (bool, error) {
+	raw := config.Env(key, strconv.FormatBool(fallback))
+	value, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, fmt.Errorf("%s must be a boolean, got %q", key, raw)
+	}
+	return value, nil
+}
+
+func envDuration(key string, fallback time.Duration) (time.Duration, error) {
+	raw := config.Env(key, fallback.String())
+	value, err := time.ParseDuration(raw)
+	if err != nil || value <= 0 {
+		return 0, fmt.Errorf("%s must be a positive duration, got %q", key, raw)
+	}
+	return value, nil
 }
