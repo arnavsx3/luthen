@@ -76,6 +76,7 @@ services:
       POLICY_MANIFEST_PATH: /config/policy-manifest.json
       IDENTITY_URL: http://identity:8081
       PROFILE_URL: http://profile:8082
+      ORDERS_URL: http://orders:8083
       ORCH_MAX_ATTEMPTS: ${ORCH_MAX_ATTEMPTS:-5}
       ORCH_RETRY_BASE: ${ORCH_RETRY_BASE:-200ms}
       ORCH_RETRY_MAX: ${ORCH_RETRY_MAX:-5s}

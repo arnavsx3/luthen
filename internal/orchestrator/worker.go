@@ -26,6 +26,7 @@ const (
 type Config struct {
 	IdentityURL   string
 	ProfileURL    string
+	OrdersURL     string
 	MaxAttempts   int
 	RetryBase     time.Duration
 	RetryMax      time.Duration
@@ -43,7 +44,7 @@ type Orchestrator struct {
 	logger *slog.Logger
 }
 
-// New validates configuration and builds the M2 step plan.
+// New validates configuration and builds the currently registered step plan.
 func New(pool *pgxpool.Pool, cfg Config, logger *slog.Logger) (*Orchestrator, error) {
 	if pool == nil {
 		return nil, errors.New("orchestrator: database pool is required")
@@ -53,8 +54,9 @@ func New(pool *pgxpool.Pool, cfg Config, logger *slog.Logger) (*Orchestrator, er
 	}
 	cfg.IdentityURL = strings.TrimRight(strings.TrimSpace(cfg.IdentityURL), "/")
 	cfg.ProfileURL = strings.TrimRight(strings.TrimSpace(cfg.ProfileURL), "/")
-	if cfg.IdentityURL == "" || cfg.ProfileURL == "" {
-		return nil, errors.New("orchestrator: IdentityURL and ProfileURL are required")
+	cfg.OrdersURL = strings.TrimRight(strings.TrimSpace(cfg.OrdersURL), "/")
+	if cfg.IdentityURL == "" || cfg.ProfileURL == "" || cfg.OrdersURL == "" {
+		return nil, errors.New("orchestrator: IdentityURL, ProfileURL, and OrdersURL are required")
 	}
 	if cfg.Clock == nil {
 		cfg.Clock = SystemClock{}
@@ -96,11 +98,17 @@ func New(pool *pgxpool.Pool, cfg Config, logger *slog.Logger) (*Orchestrator, er
 		http:    cfg.HTTPClient,
 		baseURL: cfg.ProfileURL,
 	}
+	orders := &ordersClient{
+		http:    cfg.HTTPClient,
+		baseURL: cfg.OrdersURL,
+	}
 
 	plan := []Step{
 		{Name: "tombstone_identity", Position: 1, Run: identity.Tombstone},
 		{Name: "fence_profile", Position: 2, Run: profile.Fence},
+		{Name: "fence_orders", Position: 3, Run: orders.Fence},
 		{Name: "delete_profile", Position: 5, Run: profile.Erase},
+		{Name: "anonymize_orders", Position: 6, Run: orders.Anonymize},
 	}
 	sort.Slice(plan, func(i, j int) bool { return plan[i].Position < plan[j].Position })
 	steps := make(map[string]Step, len(plan))

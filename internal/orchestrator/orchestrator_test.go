@@ -162,22 +162,26 @@ func TestCallServiceNetworkErrorHidesURLAndIsRetryable(t *testing.T) {
 
 func TestNewConfigValidationAndDefaults(t *testing.T) {
 	pool := &pgxpool.Pool{}
-	if _, err := New(nil, Config{IdentityURL: "http://i", ProfileURL: "http://p"}, nil); err == nil {
+	if _, err := New(nil, Config{IdentityURL: "http://i", ProfileURL: "http://p", OrdersURL: "http://o"}, nil); err == nil {
 		t.Fatal("New with nil pool returned nil error")
 	}
-	if _, err := New(pool, Config{IdentityURL: "http://i"}, nil); err == nil {
+	if _, err := New(pool, Config{IdentityURL: "http://i", OrdersURL: "http://o"}, nil); err == nil {
 		t.Fatal("New without ProfileURL returned nil error")
+	}
+	if _, err := New(pool, Config{IdentityURL: "http://i", ProfileURL: "http://p"}, nil); err == nil {
+		t.Fatal("New without OrdersURL returned nil error")
 	}
 	if _, err := New(pool, Config{
 		IdentityURL: "http://i",
 		ProfileURL:  "http://p",
+		OrdersURL:   "http://o",
 		RetryBase:   time.Second,
 		RetryMax:    100 * time.Millisecond,
 	}, nil); err == nil {
 		t.Fatal("New with RetryMax < RetryBase returned nil error")
 	}
 
-	orch, err := New(pool, Config{IdentityURL: "http://i/", ProfileURL: "http://p/"}, nil)
+	orch, err := New(pool, Config{IdentityURL: "http://i/", ProfileURL: "http://p/", OrdersURL: "http://o/"}, nil)
 	if err != nil {
 		t.Fatalf("New with defaults: %v", err)
 	}
@@ -189,10 +193,27 @@ func TestNewConfigValidationAndDefaults(t *testing.T) {
 		cfg.PollInterval != defaultPollInterval {
 		t.Fatalf("default config not applied: %+v", cfg)
 	}
-	if cfg.IdentityURL != "http://i" || cfg.ProfileURL != "http://p" {
+	if cfg.IdentityURL != "http://i" || cfg.ProfileURL != "http://p" || cfg.OrdersURL != "http://o" {
 		t.Fatalf("URLs not trimmed: %+v", cfg)
 	}
-	if got := len(orch.worker.plan); got != 3 {
-		t.Fatalf("M2 plan length = %d, want 3", got)
+	if got := len(orch.worker.plan); got != 5 {
+		t.Fatalf("plan length = %d, want 5", got)
+	}
+	wantPlan := []struct {
+		name     string
+		position int
+	}{
+		{"tombstone_identity", 1},
+		{"fence_profile", 2},
+		{"fence_orders", 3},
+		{"delete_profile", 5},
+		{"anonymize_orders", 6},
+	}
+	for i, want := range wantPlan {
+		got := orch.worker.plan[i]
+		if got.Name != want.name || got.Position != want.position {
+			t.Fatalf("plan[%d] = (%s, %d), want (%s, %d)",
+				i, got.Name, got.Position, want.name, want.position)
+		}
 	}
 }

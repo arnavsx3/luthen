@@ -140,7 +140,7 @@ func TestOrchestratorRetryBackoffWithControlledClock(t *testing.T) {
 		status.Steps[0].LastError != nil || status.TombstoneEpoch == nil || *status.TombstoneEpoch != 1 {
 		t.Fatalf("status after retry success = %+v", status)
 	}
-	for i := 0; i < 2; i++ {
+	for i := 0; i < 4; i++ {
 		didWork, err = orch.RunOnce(ctx)
 		if err != nil || !didWork {
 			t.Fatalf("remaining step %d = (%t, %v), want (true, nil)", i, didWork, err)
@@ -190,8 +190,10 @@ func TestOrchestratorNonRetryableFailureFailsRequestImmediately(t *testing.T) {
 		status.Steps[1].LastError == nil || !strings.Contains(*status.Steps[1].LastError, "not_fenced") {
 		t.Fatalf("failed step = %+v", status.Steps[1])
 	}
-	if status.Steps[2].Status != StepPending {
-		t.Fatalf("later step = %+v, want pending", status.Steps[2])
+	for i := 2; i < len(status.Steps); i++ {
+		if status.Steps[i].Status != StepPending {
+			t.Fatalf("later step %d = %+v, want pending", i, status.Steps[i])
+		}
 	}
 	didWork, err = orch.RunOnce(ctx)
 	if err != nil || didWork {
@@ -348,7 +350,7 @@ func TestOrchestratorLeaseExpiryResumesWithoutDuplicateEffects(t *testing.T) {
 	if tombstones != 1 {
 		t.Fatalf("tombstones after retry = %d, want 1 (idempotent tombstone)", tombstones)
 	}
-	for i := 0; i < 2; i++ {
+	for i := 0; i < 4; i++ {
 		didWork, err = orchB.RunOnce(ctx)
 		if err != nil || !didWork {
 			t.Fatalf("second worker remaining step %d = (%t, %v), want (true, nil)", i, didWork, err)
@@ -360,10 +362,17 @@ func TestOrchestratorLeaseExpiryResumesWithoutDuplicateEffects(t *testing.T) {
 		*completed.TombstoneEpoch != 1 || completed.CompletedAt == nil {
 		t.Fatalf("completed status = %+v", completed)
 	}
-	if completed.Steps[0].Status != StepDone || completed.Steps[0].Attempts != 2 ||
-		completed.Steps[1].Status != StepDone || completed.Steps[1].Attempts != 1 ||
-		completed.Steps[2].Status != StepDone || completed.Steps[2].Attempts != 1 {
-		t.Fatalf("completed steps = %+v, want attempts [2,1,1]", completed.Steps)
+	if len(completed.Steps) != 5 {
+		t.Fatalf("completed steps = %+v, want 5 steps", completed.Steps)
+	}
+	for i, step := range completed.Steps {
+		wantAttempts := 1
+		if i == 0 {
+			wantAttempts = 2
+		}
+		if step.Status != StepDone || step.Attempts != wantAttempts {
+			t.Fatalf("completed step %d = %+v, want done attempts %d", i, step, wantAttempts)
+		}
 	}
 
 	var profileRows int64
@@ -398,10 +407,17 @@ func TestOrchestratorLeaseExpiryResumesWithoutDuplicateEffects(t *testing.T) {
 	}
 
 	after := getTestStatus(t, serverA.Client(), ctx, serverA.URL, created.RequestID.String())
-	if after.Status != RequestCompleted || after.CompletedAt == nil ||
-		after.Steps[0].Status != StepDone || after.Steps[0].Attempts != 2 ||
-		after.Steps[1].Attempts != 1 || after.Steps[2].Attempts != 1 {
+	if after.Status != RequestCompleted || after.CompletedAt == nil || len(after.Steps) != 5 {
 		t.Fatalf("status after stale worker released = %+v", after)
+	}
+	for i, step := range after.Steps {
+		wantAttempts := 1
+		if i == 0 {
+			wantAttempts = 2
+		}
+		if step.Status != StepDone || step.Attempts != wantAttempts {
+			t.Fatalf("step %d after stale worker released = %+v, want attempts %d", i, step, wantAttempts)
+		}
 	}
 	if err := env.identityPool.QueryRow(ctx, `
 		SELECT count(*) FROM tombstones WHERE user_id = $1
