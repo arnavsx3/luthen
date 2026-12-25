@@ -120,13 +120,20 @@ func (s *Store) createRequestOnce(ctx context.Context, requestID pgtype.UUID, ke
 		return CreateResult{}, fmt.Errorf("lookup idempotency key: %w", err)
 	}
 
+	var existingKey string
 	err = tx.QueryRow(ctx, `
-		SELECT request_id
+		SELECT request_id, idempotency_key, status
 		FROM deletion_requests
 		WHERE user_id = $1 AND status IN ('pending', 'running')
-	`, userID).Scan(&existingID)
+	`, userID).Scan(&existingID, &existingKey, &existingStatus)
 	switch {
 	case err == nil:
+		// The same-key request may have committed between the two lookups on
+		// this Read Committed transaction; replay it instead of reporting an
+		// active-request conflict.
+		if existingKey == key {
+			return CreateResult{RequestID: existingID, Status: existingStatus}, nil
+		}
 		return CreateResult{}, &RequestInProgressError{RequestID: existingID}
 	case !errors.Is(err, pgx.ErrNoRows):
 		return CreateResult{}, fmt.Errorf("lookup active request: %w", err)
@@ -173,13 +180,17 @@ func (s *Store) resolveExisting(ctx context.Context, key string, userID pgtype.U
 	}
 
 	var activeID pgtype.UUID
+	var activeKey, activeStatus string
 	err = s.pool.QueryRow(ctx, `
-		SELECT request_id
+		SELECT request_id, idempotency_key, status
 		FROM deletion_requests
 		WHERE user_id = $1 AND status IN ('pending', 'running')
-	`, userID).Scan(&activeID)
+	`, userID).Scan(&activeID, &activeKey, &activeStatus)
 	switch {
 	case err == nil:
+		if activeKey == key {
+			return CreateResult{RequestID: activeID, Status: activeStatus}, nil
+		}
 		return CreateResult{}, &RequestInProgressError{RequestID: activeID}
 	case errors.Is(err, pgx.ErrNoRows):
 		return CreateResult{}, pgx.ErrNoRows
