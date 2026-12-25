@@ -163,12 +163,14 @@ done
 expect_status 200 "completed request status"
 expect_json '.status == "completed" and .tombstone_epoch == 1 and .last_error == null and .completed_at != null and .evidence_available == false' \
   "completed request fields"
-expect_json '.steps | length == 3' "M2 step count"
+expect_json '.steps | length == 5' "registered step count"
 expect_json '[.steps[] | {name, position, status}] == [
   {"name":"tombstone_identity","position":1,"status":"done"},
   {"name":"fence_profile","position":2,"status":"done"},
-  {"name":"delete_profile","position":5,"status":"done"}
-]' "M2 step order and status"
+  {"name":"fence_orders","position":3,"status":"done"},
+  {"name":"delete_profile","position":5,"status":"done"},
+  {"name":"anonymize_orders","position":6,"status":"done"}
+]' "registered step order and status"
 
 # Evidence endpoints exist; evidence stays empty until M6.
 http_call "$ORCHESTRATOR_URL" GET "/v1/deletion-requests/${REQUEST_ID}/evidence"
