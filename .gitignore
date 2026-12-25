@@ -1,0 +1,34 @@
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+/secrets/
+/keys/
+*.key
+*.pem
+verifier-signing-key*
+trusted-key*.json
+
+# Build outputs
+/bin/
+/luthen
+*.exe
+*.test
+*.out
+coverage.*
+*.prof
+
+# Local demo/test artifacts
+/tmp/
+/report.json
+/report*.json
+*.log
+
+# Local Postgres volume dumps if bound to the repo
+/pgdata/
+/volumes/
+
+# Editor and OS files
+.DS_Store
+.idea/
+.vscode/

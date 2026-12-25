@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "registered_services": ["orders", "profile", "search"],
+  "policies": {
+    "orders": "anonymize_retain",
+    "profile": "delete",
+    "search": "evict"
+  },
+  "key_policy": "revoke_by_user"
+}
