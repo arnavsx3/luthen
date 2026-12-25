@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -234,4 +235,309 @@ func querySearchDoc(t *testing.T, client *http.Client, baseURL, q string) []map[
 	}
 	decodeSearchBody(t, data, &resp)
 	return resp.Results
+}
+
+func TestSearchSourceFenceEraseOutboxAndAttestationHTTP(t *testing.T) {
+	sourcePool, indexPool := openSearchTestPools(t)
+	svc, server := newSearchTestService(t, sourcePool, indexPool, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	userID := testutil.MustUUID(t)
+	requestID := testutil.MustUUID(t)
+	doc1 := testutil.MustUUID(t)
+	doc2 := testutil.MustUUID(t)
+	internalPath := server.URL + "/internal/v1/users/" + userID.String()
+
+	// Erase without a fence fails closed and creates no fence row.
+	status, body := mustSearchJSON(t, server.Client(), http.MethodPost, internalPath+"/erase",
+		map[string]any{"epoch": 1, "request_id": requestID.String()})
+	assertSearchError(t, status, body, http.StatusConflict, "not_fenced")
+	var fenceCount int64
+	if err := sourcePool.QueryRow(ctx, `
+		SELECT count(*) FROM user_fence WHERE user_id = $1
+	`, userID).Scan(&fenceCount); err != nil {
+		t.Fatalf("count source fence rows: %v", err)
+	}
+	if fenceCount != 0 {
+		t.Fatalf("erase without fence created %d fence rows, want 0", fenceCount)
+	}
+
+	v1 := putSearchDocument(t, server.Client(), server.URL, userID, doc1,
+		"Synthetic Alpha Note", "First synthetic body")
+	if v1 != 1 {
+		t.Fatalf("first document version = %d, want 1", v1)
+	}
+	v2 := putSearchDocument(t, server.Client(), server.URL, userID, doc1,
+		"Synthetic Alpha Note", "Updated synthetic body")
+	if v2 != 2 {
+		t.Fatalf("second document version = %d, want 2", v2)
+	}
+	if got := putSearchDocument(t, server.Client(), server.URL, userID, doc2,
+		"Synthetic Beta Note", "Second synthetic document"); got != 1 {
+		t.Fatalf("second doc version = %d, want 1", got)
+	}
+
+	var sourceRows, upsertEvents int64
+	if err := sourcePool.QueryRow(ctx, `
+		SELECT
+			(SELECT count(*) FROM documents WHERE user_id = $1),
+			(SELECT count(*) FROM outbox WHERE user_id = $1 AND op = 'upsert' AND epoch = 0)
+	`, userID).Scan(&sourceRows, &upsertEvents); err != nil {
+		t.Fatalf("read source state: %v", err)
+	}
+	if sourceRows != 2 || upsertEvents != 3 {
+		t.Fatalf("source rows=%d upsert events=%d, want 2 and 3", sourceRows, upsertEvents)
+	}
+
+	// Pending upserts exist; attestation shows source docs and pending lag.
+	if _, err := sourcePool.Exec(ctx, `
+		UPDATE outbox
+		SET created_at = $2::timestamptz - interval '2 seconds'
+		WHERE user_id = $1 AND processed_at IS NULL
+	`, userID, searchTestClock); err != nil {
+		t.Fatalf("age pending outbox events: %v", err)
+	}
+	var pendingBefore int64
+	if err := sourcePool.QueryRow(ctx, `
+		SELECT count(*) FROM outbox WHERE user_id = $1 AND processed_at IS NULL
+	`, userID).Scan(&pendingBefore); err != nil {
+		t.Fatalf("count pending outbox events: %v", err)
+	}
+	if pendingBefore != 3 {
+		t.Fatalf("pending events before worker = %d, want 3", pendingBefore)
+	}
+	preAtt := searchAttestation(t, server.Client(), server.URL, userID)
+	if preAtt.Service != "search" || preAtt.SourceResidualDocs != 2 ||
+		preAtt.DerivedResidualDocs != 0 || preAtt.ResidualPII != 2 ||
+		preAtt.OutboxPending != 3 || preAtt.IndexLagMS < 1000 || preAtt.CheckedAt == "" {
+		t.Fatalf("pre-worker attestation = %+v", preAtt)
+	}
+
+	if processed := drainSearchOutbox(t, svc, ctx); processed != 3 {
+		t.Fatalf("drained %d upsert events, want 3", processed)
+	}
+	postUpsertAtt := searchAttestation(t, server.Client(), server.URL, userID)
+	if postUpsertAtt.SourceResidualDocs != 2 || postUpsertAtt.DerivedResidualDocs != 2 ||
+		postUpsertAtt.ResidualPII != 4 || postUpsertAtt.OutboxPending != 0 ||
+		postUpsertAtt.IndexLagMS != 0 {
+		t.Fatalf("post-upsert attestation = %+v", postUpsertAtt)
+	}
+
+	// The derived index is searchable case-insensitively before eviction.
+	results := querySearchDoc(t, server.Client(), server.URL, "ALPHA+note")
+	found := false
+	for _, result := range results {
+		if result["user_id"] != userID.String() {
+			continue
+		}
+		found = true
+		if result["doc_id"] != doc1.String() {
+			t.Fatalf("search result doc_id = %v, want %s", result["doc_id"], doc1)
+		}
+		if result["body"] != "Updated synthetic body" {
+			t.Fatalf("search result body = %v, want updated body", result["body"])
+		}
+	}
+	if !found {
+		t.Fatalf("search results before eviction missing doc %s: %+v", doc1, results)
+	}
+
+	// Fence install is idempotent, and post-fence writes are rejected.
+	installSearchFence(t, server.Client(), server.URL, userID, requestID, 1)
+	installSearchFence(t, server.Client(), server.URL, userID, requestID, 1)
+	var outboxBeforeBlocked int64
+	if err := sourcePool.QueryRow(ctx, `
+		SELECT count(*) FROM outbox WHERE user_id = $1
+	`, userID).Scan(&outboxBeforeBlocked); err != nil {
+		t.Fatalf("count outbox before blocked write: %v", err)
+	}
+	status, body = mustSearchJSON(t, server.Client(), http.MethodPut,
+		server.URL+"/v1/users/"+userID.String()+"/documents/"+doc1.String(),
+		map[string]any{"title": "Blocked", "body": "Blocked"})
+	assertSearchError(t, status, body, http.StatusConflict, "fenced")
+	if err := sourcePool.QueryRow(ctx, `
+		SELECT count(*) FROM documents WHERE user_id = $1
+	`, userID).Scan(&sourceRows); err != nil {
+		t.Fatalf("count source documents after blocked write: %v", err)
+	}
+	var outboxAfterBlocked int64
+	if err := sourcePool.QueryRow(ctx, `
+		SELECT count(*) FROM outbox WHERE user_id = $1
+	`, userID).Scan(&outboxAfterBlocked); err != nil {
+		t.Fatalf("count outbox after blocked write: %v", err)
+	}
+	if sourceRows != 2 || outboxAfterBlocked != outboxBeforeBlocked {
+		t.Fatalf("post-fence write mutated state: docs=%d outbox before=%d after=%d",
+			sourceRows, outboxBeforeBlocked, outboxAfterBlocked)
+	}
+
+	// Wrong epoch is rejected without deleting source documents.
+	status, body = mustSearchJSON(t, server.Client(), http.MethodPost, internalPath+"/erase",
+		map[string]any{"epoch": 2, "request_id": requestID.String()})
+	assertSearchError(t, status, body, http.StatusConflict, "epoch_mismatch")
+	if err := sourcePool.QueryRow(ctx, `
+		SELECT count(*) FROM documents WHERE user_id = $1
+	`, userID).Scan(&sourceRows); err != nil {
+		t.Fatalf("count source documents after wrong epoch: %v", err)
+	}
+	if sourceRows != 2 {
+		t.Fatalf("wrong-epoch erase deleted documents: %d remain", sourceRows)
+	}
+
+	// First erase deletes source docs and enqueues exactly one evict event.
+	erase := eraseSearchUser(t, server.Client(), server.URL, userID, requestID, 1)
+	if erase.DeletedSourceDocs != 2 {
+		t.Fatalf("first erase deleted %d source docs, want 2", erase.DeletedSourceDocs)
+	}
+	var evictEvents int64
+	if err := sourcePool.QueryRow(ctx, `
+		SELECT count(*) FROM outbox WHERE user_id = $1 AND op = 'evict' AND epoch = 1
+	`, userID).Scan(&evictEvents); err != nil {
+		t.Fatalf("count evict events: %v", err)
+	}
+	if evictEvents != 1 {
+		t.Fatalf("evict events after first erase = %d, want 1", evictEvents)
+	}
+	if again := eraseSearchUser(t, server.Client(), server.URL, userID, requestID, 1); again.DeletedSourceDocs != 0 {
+		t.Fatalf("erase retry deleted %d source docs, want 0", again.DeletedSourceDocs)
+	}
+	if err := sourcePool.QueryRow(ctx, `
+		SELECT count(*) FROM outbox WHERE user_id = $1 AND op = 'evict' AND epoch = 1
+	`, userID).Scan(&evictEvents); err != nil {
+		t.Fatalf("count evict events after retry: %v", err)
+	}
+	if evictEvents != 1 {
+		t.Fatalf("erase retry enqueued extra evict events: %d", evictEvents)
+	}
+
+	// Before the worker drains the evict event, derived docs and pending lag remain.
+	preEvictAtt := searchAttestation(t, server.Client(), server.URL, userID)
+	if preEvictAtt.SourceResidualDocs != 0 || preEvictAtt.DerivedResidualDocs != 2 ||
+		preEvictAtt.ResidualPII != 2 || preEvictAtt.OutboxPending != 1 {
+		t.Fatalf("pre-evict attestation = %+v", preEvictAtt)
+	}
+	if processed := drainSearchOutbox(t, svc, ctx); processed != 1 {
+		t.Fatalf("drained %d evict events, want 1", processed)
+	}
+	finalAtt := searchAttestation(t, server.Client(), server.URL, userID)
+	if finalAtt.SourceResidualDocs != 0 || finalAtt.DerivedResidualDocs != 0 ||
+		finalAtt.ResidualPII != 0 || finalAtt.OutboxPending != 0 || finalAtt.IndexLagMS != 0 {
+		t.Fatalf("final attestation = %+v, want all zero", finalAtt)
+	}
+	for _, result := range querySearchDoc(t, server.Client(), server.URL, "synthetic") {
+		if result["user_id"] == userID.String() {
+			t.Fatalf("search after eviction still returned evicted document: %+v", result)
+		}
+	}
+
+	var derivedStatus string
+	var derivedEpoch int64
+	if err := indexPool.QueryRow(ctx, `
+		SELECT status, epoch FROM derived_user_fence WHERE user_id = $1
+	`, userID).Scan(&derivedStatus, &derivedEpoch); err != nil {
+		t.Fatalf("read derived fence: %v", err)
+	}
+	if derivedStatus != "fenced" || derivedEpoch != 1 {
+		t.Fatalf("derived fence = (%q, %d), want (fenced, 1)", derivedStatus, derivedEpoch)
+	}
+	var sourceStatus string
+	var sourceEpoch int64
+	if err := sourcePool.QueryRow(ctx, `
+		SELECT status, epoch FROM user_fence WHERE user_id = $1
+	`, userID).Scan(&sourceStatus, &sourceEpoch); err != nil {
+		t.Fatalf("read source fence: %v", err)
+	}
+	if sourceStatus != "fenced" || sourceEpoch != 1 {
+		t.Fatalf("source fence = (%q, %d), want (fenced, 1)", sourceStatus, sourceEpoch)
+	}
+}
+
+func TestSearchOutboxEventsCarryMetadataOnly(t *testing.T) {
+	sourcePool, indexPool := openSearchTestPools(t)
+	svc, server := newSearchTestService(t, sourcePool, indexPool, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	userID := testutil.MustUUID(t)
+	docID := testutil.MustUUID(t)
+	const (
+		titleSentinel = "SENTINEL_TITLE_PII_4f9a"
+		bodySentinel  = "SENTINEL_BODY_PII_8c2d"
+	)
+	putSearchDocument(t, server.Client(), server.URL, userID, docID, titleSentinel, bodySentinel)
+
+	rows, err := sourcePool.Query(ctx, `
+		SELECT row_to_json(o)::text
+		FROM outbox o
+		WHERE user_id = $1
+	`, userID)
+	if err != nil {
+		t.Fatalf("read outbox rows: %v", err)
+	}
+	defer rows.Close()
+	count := 0
+	for rows.Next() {
+		var rowJSON string
+		if err := rows.Scan(&rowJSON); err != nil {
+			t.Fatalf("scan outbox row: %v", err)
+		}
+		count++
+		if strings.Contains(rowJSON, titleSentinel) || strings.Contains(rowJSON, bodySentinel) {
+			t.Fatalf("outbox row leaked document content: %s", rowJSON)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate outbox rows: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("outbox rows = %d, want 1", count)
+	}
+
+	columnRows, err := sourcePool.Query(ctx, `
+		SELECT column_name
+		FROM information_schema.columns
+		WHERE table_schema = 'public' AND table_name = 'outbox'
+		ORDER BY ordinal_position
+	`)
+	if err != nil {
+		t.Fatalf("read outbox columns: %v", err)
+	}
+	defer columnRows.Close()
+	var columns []string
+	for columnRows.Next() {
+		var column string
+		if err := columnRows.Scan(&column); err != nil {
+			t.Fatalf("scan outbox column: %v", err)
+		}
+		columns = append(columns, column)
+	}
+	if err := columnRows.Err(); err != nil {
+		t.Fatalf("iterate outbox columns: %v", err)
+	}
+	wantColumns := map[string]bool{
+		"id": true, "user_id": true, "doc_id": true, "op": true, "epoch": true,
+		"created_at": true, "processed_at": true, "last_error": true,
+	}
+	if len(columns) != len(wantColumns) {
+		t.Fatalf("outbox columns = %v, want exactly %d metadata columns", columns, len(wantColumns))
+	}
+	for _, column := range columns {
+		if !wantColumns[column] {
+			t.Fatalf("outbox has unexpected non-metadata column %q", column)
+		}
+	}
+
+	if processed := drainSearchOutbox(t, svc, ctx); processed != 1 {
+		t.Fatalf("drained %d events, want 1", processed)
+	}
+	var rowJSON string
+	if err := sourcePool.QueryRow(ctx, `
+		SELECT row_to_json(o)::text FROM outbox o WHERE user_id = $1
+	`, userID).Scan(&rowJSON); err != nil {
+		t.Fatalf("read processed outbox row: %v", err)
+	}
+	if strings.Contains(rowJSON, titleSentinel) || strings.Contains(rowJSON, bodySentinel) {
+		t.Fatalf("processed outbox row leaked document content: %s", rowJSON)
+	}
 }
