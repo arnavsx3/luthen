@@ -1,6 +1,7 @@
 # Implementation guide
 
-**Status:** design accepted; no application code exists yet. M0 is the next step.
+**Status:** design accepted; **M0 complete** (scaffold, local topology, migrations, health,
+and seed). M1 is next.
 **Audience:** whoever is building the next milestone.
 **Read first:** [Architecture](architecture.md) and [AGENTS.md](../AGENTS.md). The ADRs are
 linked throughout.
@@ -189,8 +190,10 @@ Use these names consistently (document all in `.env.example`; secrets get placeh
 | Variable | Used by | Notes |
 |---|---|---|
 | `PORT` | every service | HTTP listen port |
-| `DATABASE_URL` | single-DB services, migrate | Role-specific DSN |
-| `SEARCH_SOURCE_DSN`, `SEARCH_INDEX_DSN` | search, migrations | Two separate roles/DBs |
+| `DATABASE_URL` | single-DB services | Role-specific DSN |
+| `SEARCH_SOURCE_DSN`, `SEARCH_INDEX_DSN` | search | Two separate roles/DBs |
+| `IDENTITY_DATABASE_URL`, `PROFILE_DATABASE_URL`, `ORDERS_DATABASE_URL`, `SEARCH_SOURCE_DSN`, `SEARCH_INDEX_DSN`, `ORCHESTRATOR_DATABASE_URL`, `KEYS_DATABASE_URL` | migrate | Role-specific DSN for all seven databases; Compose sets these |
+| `MIGRATIONS_DIR` | migrate | Default `migrations`; Compose sets `/app/migrations` |
 | `IDENTITY_URL`, `PROFILE_URL`, `ORDERS_URL`, `SEARCH_URL`, `KEYS_URL`, `VERIFIER_URL` | orchestrator | Base URLs on Compose network |
 | `PROFILE_URL`, `ORDERS_URL`, `SEARCH_URL`, `KEYS_URL` | verifier | Read-only attestation calls |
 | `POLICY_MANIFEST_PATH` | orchestrator, verifier | Default `/config/policy-manifest.json` |
@@ -848,7 +851,7 @@ Each milestone ships code, migrations (if changed), tests, acceptance evidence, 
 handoff update. Do not start the next until the acceptance passes. ADRs are already
 written; read the listed one before coding.
 
-### M0 — Scaffold and local topology
+### M0 — Scaffold and local topology (complete)
 
 **ADR:** [001](adr/001-stack-and-boundaries.md) · **Depends on:** nothing
 
@@ -968,6 +971,12 @@ tamper fails → restore key DB → decrypt fails; 1,000 correctness scenarios p
 - `make up` builds one image and starts Compose; first run creates Postgres roles/DBs via
   init script. If `scripts/postgres-init.sh` changes, reset the volume explicitly (e.g.,
   `docker compose down -v`) — this destroys local data only.
+- M0 topology detail: Compose runs a one-shot `migrate` service after Postgres is healthy,
+  and app services wait for it via `service_completed_successfully`, so `make up` on a
+  clean volume applies migrations before `/readyz` schema checks. `make migrate` runs the
+  same service again and is a no-op when current. Service and Postgres ports bind to
+  `127.0.0.1` on a private Compose bridge network; `ledger` and `blobs` are named volumes
+  separate from `pgdata`.
 - `make seed` is a destructive **local demo** reset. It may delete/reset the synthetic demo
   user's fixture rows (including fence/tombstone rows for that UUID) so the demo can be
   replayed. It is not part of deletion semantics and must never run against non-demo data.
@@ -988,8 +997,10 @@ handoff/implementation when implemented:
   acceptance quick and tests controllable).
 - Exact Ed25519 private key file encoding (documented in `.env.example`/README at M6;
   seed base64 + public key JSON is the suggested simple option).
-- Whether `/readyz` performs a schema-table check or only `SELECT 1` (schema check is
-  preferred if cheap).
+- [Decided in M0] `/readyz` pings the service DB(s) and checks that a known schema table
+  exists (`tombstones`, `profiles`, `orders`, `documents` in both search DBs,
+  `deletion_requests`, `user_keys`); keys also checks ledger readability. Missing schema
+  returns `503`.
 - CLI packaging inside Compose (`docker compose run --rm luthen ...`) vs host binary;
   Make targets should hide the difference for the demo.
 
