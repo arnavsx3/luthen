@@ -163,13 +163,15 @@ done
 expect_status 200 "completed request status"
 expect_json '.status == "completed" and .tombstone_epoch == 1 and .last_error == null and .completed_at != null and .evidence_available == false' \
   "completed request fields"
-expect_json '.steps | length == 5' "registered step count"
+expect_json '.steps | length == 7' "registered step count"
 expect_json '[.steps[] | {name, position, status}] == [
   {"name":"tombstone_identity","position":1,"status":"done"},
   {"name":"fence_profile","position":2,"status":"done"},
   {"name":"fence_orders","position":3,"status":"done"},
+  {"name":"fence_search","position":4,"status":"done"},
   {"name":"delete_profile","position":5,"status":"done"},
-  {"name":"anonymize_orders","position":6,"status":"done"}
+  {"name":"anonymize_orders","position":6,"status":"done"},
+  {"name":"evict_search","position":7,"status":"done"}
 ]' "registered step order and status"
 
 # Evidence endpoints exist; evidence stays empty until M6.
@@ -211,7 +213,9 @@ if ! grep -q '^status completed$' "$STATUS_OUT" ||
    ! grep -q '^tombstone_epoch 1$' "$STATUS_OUT" ||
    ! grep -q 'tombstone_identity done' "$STATUS_OUT" ||
    ! grep -q 'fence_profile done' "$STATUS_OUT" ||
-   ! grep -q 'delete_profile done' "$STATUS_OUT"; then
+   ! grep -q 'fence_search done' "$STATUS_OUT" ||
+   ! grep -q 'delete_profile done' "$STATUS_OUT" ||
+   ! grep -q 'evict_search done' "$STATUS_OUT"; then
   cat "$STATUS_OUT" >&2
   fail "CLI status did not render completed steps"
 fi
