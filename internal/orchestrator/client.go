@@ -36,6 +36,11 @@ type ordersClient struct {
 	baseURL string
 }
 
+type searchClient struct {
+	http    *http.Client
+	baseURL string
+}
+
 type tombstoneRequest struct {
 	UserID    pgtype.UUID `json:"user_id"`
 	RequestID pgtype.UUID `json:"request_id"`
@@ -84,6 +89,25 @@ type eraseOrdersRequest struct {
 type eraseOrdersResponse struct {
 	Anonymized      bool  `json:"anonymized"`
 	RetainedRecords int64 `json:"retained_records"`
+}
+
+type fenceSearchRequest struct {
+	Epoch     int64       `json:"epoch"`
+	RequestID pgtype.UUID `json:"request_id"`
+}
+
+type fenceSearchResponse struct {
+	Fenced bool  `json:"fenced"`
+	Epoch  int64 `json:"epoch"`
+}
+
+type eraseSearchRequest struct {
+	RequestID pgtype.UUID `json:"request_id"`
+	Epoch     int64       `json:"epoch"`
+}
+
+type eraseSearchResponse struct {
+	DeletedSourceDocs int64 `json:"deleted_source_docs"`
 }
 
 func (c *identityClient) Tombstone(ctx context.Context, req Request) error {
@@ -186,6 +210,46 @@ func (c *ordersClient) Anonymize(ctx context.Context, req Request) error {
 	}
 	if !response.Anonymized {
 		return &StepError{Retryable: false, Message: "orders: unexpected erase response"}
+	}
+	return nil
+}
+
+func (c *searchClient) Fence(ctx context.Context, req Request) error {
+	epoch, err := requestTombstoneEpoch(req)
+	if err != nil {
+		return err
+	}
+	var response fenceSearchResponse
+	path := "/internal/v1/users/" + req.UserID.String() + "/fence"
+	if err := callService(ctx, c.http, "search", http.MethodPost,
+		c.baseURL+path, fenceSearchRequest{
+			Epoch:     epoch,
+			RequestID: req.RequestID,
+		}, &response); err != nil {
+		return err
+	}
+	if !response.Fenced || response.Epoch != epoch {
+		return &StepError{Retryable: false, Message: "search: unexpected fence response"}
+	}
+	return nil
+}
+
+func (c *searchClient) Evict(ctx context.Context, req Request) error {
+	epoch, err := requestTombstoneEpoch(req)
+	if err != nil {
+		return err
+	}
+	var response eraseSearchResponse
+	path := "/internal/v1/users/" + req.UserID.String() + "/erase"
+	if err := callService(ctx, c.http, "search", http.MethodPost,
+		c.baseURL+path, eraseSearchRequest{
+			RequestID: req.RequestID,
+			Epoch:     epoch,
+		}, &response); err != nil {
+		return err
+	}
+	if response.DeletedSourceDocs < 0 {
+		return &StepError{Retryable: false, Message: "search: unexpected erase response"}
 	}
 	return nil
 }

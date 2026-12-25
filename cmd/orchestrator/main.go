@@ -42,6 +42,10 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	searchURL, err := config.Require("SEARCH_URL")
+	if err != nil {
+		return err
+	}
 
 	maxAttempts, err := envPositiveInt("ORCH_MAX_ATTEMPTS", 5)
 	if err != nil {
@@ -73,6 +77,7 @@ func run(logger *slog.Logger) error {
 		IdentityURL:   identityURL,
 		ProfileURL:    profileURL,
 		OrdersURL:     ordersURL,
+		SearchURL:     searchURL,
 		MaxAttempts:   maxAttempts,
 		RetryBase:     retryBase,
 		RetryMax:      retryMax,
