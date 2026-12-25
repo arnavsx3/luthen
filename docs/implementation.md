@@ -1,6 +1,6 @@
 # Implementation guide
 
-**Status:** design accepted; **M1 complete** (fence protocol, Identity, Profile). M2 is next.
+**Status:** design accepted; **M2 complete** (orchestrator state machine and steps 1, 2, 5). M3 is next.
 **Audience:** whoever is building the next milestone.
 **Read first:** [Architecture](architecture.md) and [AGENTS.md](../AGENTS.md). The ADRs are
 linked throughout.
@@ -881,7 +881,7 @@ from a clean volume; `make seed` is rerunnable; `make test` passes.
 **Acceptance:** delete a seeded user via Profile endpoints → row gone; a write after fence
 gets 409; a write held before fence and committed is deleted.
 
-### M2 — Orchestrator state machine
+### M2 — Orchestrator state machine (complete)
 
 **ADR:** [003](adr/003-orchestrator-state-machine.md) · **Depends on:** M1
 

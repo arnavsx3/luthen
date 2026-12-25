@@ -3,8 +3,8 @@
 **Last updated:** 2026-12-25
 **Repository:** https://github.com/arnavsx3/luthen
 **Branch:** `main`
-**Current milestone:** **M1 complete** — write fencing, Identity tombstone/sessions, and Profile write/erase/attestation verified; **M2 is next**
-**Remote:** `origin` is linked; M0 and M1 commits are pushed to `main`.
+**Current milestone:** **M2 complete** — orchestrator state machine, idempotency, leases/retries, forward recovery, status/evidence endpoints, and steps 1, 2, 5 verified; **M3 is next**
+**Remote:** `origin` is linked; M0 and M1 commits are pushed to `main` (M2 commit local until pushed).
 
 This file is the first thing to read after `AGENTS.md`. It records what actually exists,
 what was decided, and exactly what the next session should do. Keep it short enough to read
@@ -29,8 +29,9 @@ binaries, a multi-stage Dockerfile, a Docker Compose topology with one Postgres 
 (seven logical databases and restricted roles), named `pgdata`, `ledger`, and `blobs`
 volumes, plain SQL migrations for all seven databases, an idempotent migration runner, Make
 targets, `.env.example`, structured logging, `/healthz` and `/readyz` on every service, and
-a deterministic, rerunnable synthetic seed fixture. The CLI is a usage-only stub; no
-deletion, fencing, outbox, key, or evidence behavior exists beyond M1.
+a deterministic, rerunnable synthetic seed fixture. At M0 the CLI was a usage-only stub;
+M1 added fencing/Identity/Profile and M2 added the orchestrator and minimal CLI
+request/status commands.
 
 **M1 is complete.** The write-fencing protocol and both Identity and Profile M1 slices
 exist and are covered by real-Postgres integration tests:
@@ -61,7 +62,48 @@ exist and are covered by real-Postgres integration tests:
   Profile HTTP endpoints: pre-fence write, fence, post-fence 409, erase, 404 read,
   attestation, and idempotent erase retry.
 
-The next session starts at M2 (see §6). Do not start M2 until reading ADR-003 and the M2
+**M2 is complete.** The durable orchestrator and its first three real steps exist:
+
+- `migrations/orchestrator/0001_init.sql` already contained the durable tables; M2 wires
+  them. `internal/orchestrator` owns request creation, status/evidence reads, the worker,
+  and Identity/Profile step clients.
+- Request creation validates `Idempotency-Key` (required, ≤128 chars) and JSON `user_id`;
+  one transaction inserts `deletion_requests` and the M2 step rows (`tombstone_identity`
+  position 1, `fence_profile` position 2, `delete_profile` position 5). Duplicate key +
+  same user returns `202` with the same request ID and current status; key reuse by a
+  different user returns `409 idempotency_conflict`; another key while the user has an
+  active request returns `409 request_in_progress` with `details.request_id`; unique
+  races re-read and resolve.
+- Status endpoint returns the request fields, ordered steps, sanitized `last_error`, and
+  `evidence_available`. Evidence endpoint serves stored envelope bytes verbatim when
+  present, `409 evidence_not_ready` otherwise, and `404` for unknown requests; evidence
+  remains empty until M6.
+- Worker claims the oldest runnable step with `FOR UPDATE SKIP LOCKED`, increments
+  attempts, sets a lease, marks the request `running`, and rejects later steps until every
+  lower-position step is `done`. Completion/retry/failure updates are fenced by
+  `attempts`, so stale workers lose after a lease takeover. Retry classification covers
+  network/timeouts, 5xx/429/408, and verifier `409 verification_failed`; other 409/4xx are
+  terminal. Exponential backoff uses `ORCH_RETRY_BASE`/`ORCH_RETRY_MAX`, and attempts are
+  capped by `ORCH_MAX_ATTEMPTS`. Stored errors are sanitized codes/messages, never raw
+  response bodies. `tombstone_epoch` is persisted from step 1 and read by steps 2/5.
+- `cmd/orchestrator` requires `DATABASE_URL`, `IDENTITY_URL`, `PROFILE_URL`, parses the
+  `ORCH_*` tuning envs, runs the worker loop, and shuts down gracefully. Compose sets the
+  Identity/Profile URLs and tuning defaults.
+- `cmd/luthen` now implements minimal `request [--wait]` and `status` commands for M2.
+- Tests: unit tests for backoff, error sanitization/classification, network failures, and
+  config defaults; integration tests (real Postgres + in-process Identity/Profile HTTP
+  servers) cover lifecycle/effects, idempotency and validation, concurrent key/active
+  races, controlled-clock retry backoff, non-retryable and max-attempt terminal failures,
+  and lease takeover after a paused post-effect hook without duplicate effects. The test
+  clock is far-future and test cleanup is scoped to those rows so the Compose worker
+  (wall clock) cannot claim test requests. `make integration` passes
+  `ORCHESTRATOR_TEST_DATABASE_URL`.
+- `scripts/acceptance-m2.sh` seeds, stops Identity to hold a request non-terminal, creates
+  via CLI, checks duplicate key returns the same request ID, stops/restarts Orchestrator
+  while non-terminal, waits for completion, verifies ordered steps, evidence 409, exactly
+  one tombstone, no profile, and CLI status output.
+
+The next session starts at M3 (see §6). Do not start M3 until reading ADR-004 and the M3
 sections of `docs/implementation.md`.
 
 ## 2. Project in one paragraph
@@ -138,8 +180,8 @@ These are accepted in the ADRs. The user has explicitly closed the scope-debate 
 |---|---|---|---|
 | M0 | Go module, Compose, Postgres DBs/roles, migrations, health checks, Makefile, seed | **Done** | `make up` healthy; `make migrate` clean-volume idempotent; `make seed` rerunnable; `make test` and `go vet ./...` pass |
 | M1 | Identity tombstone + fence protocol + Profile write/delete | **Done** | Post-fence write gets 409; pre-fence write is deleted |
-| M2 | Orchestrator state machine, idempotency, retries, step leases | **Next** | Duplicate request same ID; restart resumes without duplicate effects |
-| M3 | Orders anonymize + retain | Pending | 0 residual PII; financial totals/count unchanged; retry is a no-op |
+| M2 | Orchestrator state machine, idempotency, retries, step leases | **Done** | Duplicate request same ID; restart resumes without duplicate effects |
+| M3 | Orders anonymize + retain | **Next** | 0 residual PII; financial totals/count unchanged; retry is a no-op |
 | M4 | Search source + outbox + worker + derived index | Pending | Index converges to 0; delayed stale upsert cannot resurrect a doc |
 | M5 | Keys + ledger + encrypted backup/restore | Pending | Unwrap fails after revocation and after key-DB restore |
 | M6 | Verifier + signed evidence + offline verify CLI | Pending | Report verifies; tampering fails; scope/limitations present |
@@ -148,52 +190,48 @@ These are accepted in the ADRs. The user has explicitly closed the scope-debate 
 The full milestone details, APIs, schemas, and repository layout are in
 `docs/implementation.md`. Do not duplicate them here; update this table as work lands.
 
-## 6. M1 complete and exact next step: M2
+## 6. M2 complete and exact next step: M3
 
-### M1 delivered (verified)
+### M2 delivered (verified)
 
-- `internal/fence` helpers with typed errors and fail-closed zero-row behavior; all
-  mutating callers use `pgx.TxOptions{IsoLevel: pgx.ReadCommitted}` and keep the fence
-  lock and data mutation in one transaction.
-- Identity and Profile HTTP endpoints from `docs/implementation.md` §5.1–§5.2, wired into
-  `cmd/identity` and `cmd/profile`.
-- `make integration` runs real-Postgres tests (`-tags=integration -p 1`) with deterministic
-  hooks/barriers, no sleeps for ordering; `internal/testutil` provides connection and
-  lock-wait helpers for tests only.
-- `scripts/acceptance-m1.sh` exercises the seeded demo user via Profile endpoints.
+- `internal/orchestrator`: request creation/idempotency, status/evidence endpoints, step
+  worker with `FOR UPDATE SKIP LOCKED` leases, attempts-fenced transitions, retry
+  classification/backoff/cap, and real Identity/Profile step clients for positions 1, 2,
+  and 5. Test hooks (`Clock`, `AfterStepEffect`, injectable HTTP client) stay off in
+  production wiring.
+- `cmd/orchestrator` runs the worker and HTTP API with graceful shutdown; Compose passes
+  `IDENTITY_URL`, `PROFILE_URL`, and `ORCH_*` tuning envs.
+- `cmd/luthen` has minimal `request` and `status`; `scripts/acceptance-m2.sh` proves
+  duplicate-key idempotency and stop/restart forward recovery against Compose.
+- `make integration` includes real-Postgres orchestrator tests with deterministic
+  controlled-clock lease/retry coverage and no sleep-based race ordering.
 
-M1 clean-volume acceptance command (wipes local Compose volumes):
+M2 clean-volume acceptance command (wipes local Compose volumes):
 
 ```bash
-docker compose down -v && make up && make health && make test && make integration && ./scripts/acceptance-m1.sh && test -z "$(gofmt -l .)" && go vet ./...
+docker compose down -v && make up && make health && make test && make integration && ./scripts/acceptance-m2.sh && test -z "$(gofmt -l .)" && go vet ./...
 ```
 
 Verified 2026-12-25; step-by-step:
 
 ```text
-make up        # rebuild image, fresh Postgres, migrate, start 7 services
-make health    # every /healthz and /readyz green
-make test      # unit tests pass
-make integration  # real-Postgres fence/Identity/Profile tests pass
-./scripts/acceptance-m1.sh  # seeded Profile endpoints fence/erase/attestation pass
-gofmt -l .     # clean
-go vet ./...   # clean
+make up                      # rebuild image, fresh Postgres, migrate, start 7 services
+make health                  # every /healthz and /readyz green
+make test                    # unit tests pass
+make integration             # real-Postgres orchestrator/Identity/Profile tests pass
+./scripts/acceptance-m2.sh   # duplicate key + stop/restart recovery pass
+gofmt -l .                   # clean
+go vet ./...                 # clean
 ```
 
-### Exact next step: M2
+### Exact next step: M3
 
-Read ADR-003 and `docs/implementation.md` §5.7, §6, §6.1, §6.2, §7 (only if touching
-fences), and §9 (M2). Implement M2 only: orchestrator schema/store, request creation and
-idempotency key handling, step worker with leases/retries and forward recovery, HTTP
-status/evidence endpoints (evidence empty until M6), and register steps 1, 2, and 5
-(`tombstone_identity`, `fence_profile`, `delete_profile`) using real Identity/Profile
-calls. Add deterministic test hooks and controlled-clock tests.
-
-Acceptance for M2: duplicate idempotency key returns the same request ID; stopping and
-restarting the orchestrator (or expiring a lease) resumes a non-terminal request without
-duplicate effects.
-
-Do not start M3 before M2 acceptance passes.
+Read ADR-004, `docs/implementation.md` §4 (Orders schema), §5 (Orders endpoints), §6
+(steps 3 `fence_orders` and 6 `anonymize_orders`), §7.1, and §9 (M3). Implement M3 only:
+Orders service write endpoints (customer, order), fence/erase/attestation endpoints, and
+orchestrator steps 3 and 6 using real Orders calls. Add integration and acceptance tests
+proving PII removal, financial fields/counts unchanged, and retry no-op via
+`anonymized_at`. Do not start M4 before M3 acceptance passes.
 
 ## 7. Things that will bite if forgotten
 
@@ -207,16 +245,20 @@ Do not start M3 before M2 acceptance passes.
 - **Evidence bytes:** sign the exact payload bytes. Do not unmarshal/re-marshal before
   verifying, and do not put raw user IDs/PII in the payload.
 - **Test determinism:** use barriers/hooks, not sleeps. Real Postgres for lock behaviour.
+- **Orchestrator leases:** step transitions are fenced by the claimed `attempts`; stale
+  workers must lose. Handlers stay idempotent because at-least-once execution is expected.
+  Orchestrator integration rows use far-future timestamps so the Compose worker cannot
+  claim them.
 - **Scope discipline:** no legal holds, analytics, chaos matrix, or performance marketing.
 
 ## 8. How the next session should begin
 
-1. `git pull` and `git log --oneline` — confirm the four setup commits.
+1. `git pull` and `git log --oneline` — confirm M2 commit(s) are present.
 2. Read `AGENTS.md`, this file, `docs/architecture.md`, `docs/implementation.md`, and
-   ADR-001.
+   ADR-004 (plus ADR-003 for the existing orchestrator state machine).
 3. Confirm the working tree is clean and Docker is available.
-4. Start the M0 checklist above.
-5. Do not ask the user to choose a project or re-review scope. M0 is locked.
+4. Run the M2 clean-volume acceptance command in §6 if baseline verification is needed.
+5. Start the M3 slice exactly as described in §6. Do not start M4 early.
 
 If the user asks a conceptual question, answer it and connect it to the relevant ADR. If
 they ask for a new feature, put it in `docs/future-work.md` unless they explicitly change
