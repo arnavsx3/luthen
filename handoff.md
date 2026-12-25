@@ -1,10 +1,10 @@
 # Handoff
 
-**Last updated:** 2026-12-21
+**Last updated:** 2026-12-25
 **Repository:** https://github.com/arnavsx3/luthen
 **Branch:** `main`
-**Current milestone:** none started — design/docs complete, **M0 is next**
-**Remote:** `origin` is linked; the initial history is pushed after the four setup commits.
+**Current milestone:** **M0 complete** — scaffold and local topology verified; **M1 is next**
+**Remote:** `origin` is linked; M0 commits are pushed to `main`.
 
 This file is the first thing to read after `AGENTS.md`. It records what actually exists,
 what was decided, and exactly what the next session should do. Keep it short enough to read
@@ -24,8 +24,14 @@ The repository was created from scratch with intentional, reviewable history:
 Commit 4 lands immediately after this file. If any of those docs are missing, the setup was
 not completed; restore them before starting code.
 
-**No application code exists yet.** There is no `go.mod`, `docker-compose.yml`, migration,
-Makefile, or test. Do not claim otherwise. The next session starts at M0.
+**M0 is complete.** The repository now has a Go 1.27 module with health-only service
+binaries, a multi-stage Dockerfile, a Docker Compose topology with one Postgres 17 server
+(seven logical databases and restricted roles), named `pgdata`, `ledger`, and `blobs`
+volumes, plain SQL migrations for all seven databases, an idempotent migration runner, Make
+targets, `.env.example`, structured logging, `/healthz` and `/readyz` on every service, and
+a deterministic, rerunnable synthetic seed fixture. The CLI is a usage-only stub; no
+deletion, fencing, outbox, key, or evidence behavior exists yet. The next session starts at
+M1 (see §6).
 
 ## 2. Project in one paragraph
 
@@ -99,8 +105,8 @@ These are accepted in the ADRs. The user has explicitly closed the scope-debate 
 
 | Milestone | Scope | Status | Acceptance |
 |---|---|---|---|
-| M0 | Go module, Compose, Postgres DBs/roles, migrations, health checks, Makefile, seed | **Next** | `make up` healthy; `make seed` creates demo user |
-| M1 | Identity tombstone + fence protocol + Profile write/delete | Pending | Post-fence write gets 409; pre-fence write is deleted |
+| M0 | Go module, Compose, Postgres DBs/roles, migrations, health checks, Makefile, seed | **Done** | `make up` healthy; `make migrate` clean-volume idempotent; `make seed` rerunnable; `make test` and `go vet ./...` pass |
+| M1 | Identity tombstone + fence protocol + Profile write/delete | **Next** | Post-fence write gets 409; pre-fence write is deleted |
 | M2 | Orchestrator state machine, idempotency, retries, step leases | Pending | Duplicate request same ID; restart resumes without duplicate effects |
 | M3 | Orders anonymize + retain | Pending | 0 residual PII; financial totals/count unchanged; retry is a no-op |
 | M4 | Search source + outbox + worker + derived index | Pending | Index converges to 0; delayed stale upsert cannot resurrect a doc |
@@ -111,70 +117,72 @@ These are accepted in the ADRs. The user has explicitly closed the scope-debate 
 The full milestone details, APIs, schemas, and repository layout are in
 `docs/implementation.md`. Do not duplicate them here; update this table as work lands.
 
-## 6. Exact next step: M0
+## 6. M0 complete and exact next step: M1
 
-Start in `/home/arnav/luthen` and implement M0 only. Do not add business logic beyond what
-M0 needs to prove the local topology.
+### M0 delivered (verified)
 
-### M0 tasks
+- Go 1.27 module `github.com/arnavsx3/luthen` with `pgx/v5` only; `internal/api` provides
+  JSON/error helpers, `slog` logging, graceful HTTP serving, `/healthz`, and `/readyz`;
+  `internal/config` provides env/port parsing.
+- `cmd/{orchestrator,identity,profile,orders,search,keys,verifier,migrate,luthen}/main.go`;
+  service binaries are health-only; `luthen` prints usage.
+- Multi-stage `Dockerfile` builds every binary into one non-root runtime image.
+- `docker-compose.yml`: one `postgres:17-alpine` (`127.0.0.1:5432`), seven databases and
+  restricted roles via `scripts/postgres-init.sh`, one-shot `migrate` service gated before
+  the seven app services, ports `127.0.0.1:8080`–`8086`, private Compose bridge network,
+  named `pgdata`, `ledger`, and `blobs` volumes, Postgres and service healthchecks.
+- `migrations/*/0001_init.sql` contain the §4 base schemas for all seven databases.
+  `cmd/migrate` applies files lexically with `schema_migrations` tracking and per-file
+  transactions, and is idempotent.
+- `/readyz` checks DB ping + a known schema table (Search checks both DBs; Keys checks DB
+  and ledger directory/file readability); returns 503 on failure.
+- `Makefile` contract is present: `up`, `down`, `ps`, `logs`, `health`, `migrate`, `seed`,
+  `test`, `integration`, `correctness`, `demo`, `fmt`, `vet` (later-milestone targets fail
+  with "not implemented until Mx").
+- `scripts/seed.sh` deterministically resets only demo UUID
+  `11111111-1111-4111-8111-111111111111`: active fences, synthetic Profile (`.test` PII),
+  Orders customer + 2 orders, 2 Search source docs + metadata-only outbox upsert events +
+  matching index rows. No key/backup fixture.
+- `.env.example`, `.gitignore`, `.dockerignore`, `config/policy-manifest.json` are in place.
 
-1. **Go module and binaries**
-   - `go mod init github.com/arnavsx3/luthen`
-   - Create `cmd/{orchestrator,identity,profile,orders,search,keys,verifier,luthen}/main.go`.
-   - For M0, each service binary can serve `/healthz` and `/readyz`; the CLI can print usage.
-   - Shared HTTP/health/logging helpers under `internal/api`.
-2. **Compose topology**
-   - One `postgres:17-alpine` service.
-   - Logical databases: `identity`, `profile`, `orders`, `search_source`, `search_index`,
-     `orchestrator`, `keys`.
-   - One restricted role per database; no cross-database grants.
-   - Named volumes for Postgres data, ledger (`/var/lib/luthen/ledger`), and blobs
-     (`/var/lib/luthen/blobs`).
-   - Service containers on an internal Compose network. Expose orchestrator/verifier and
-     the demo endpoints locally; do not expose Postgres publicly beyond localhost.
-3. **Migrations**
-   - Plain SQL under `migrations/<db>/`, applied in lexical order.
-   - Land the base schema needed by seed and later milestones: `user_fence`,
-     `derived_user_fence`, Identity tombstones/sessions, Profile profiles, Orders
-     customers/orders, Search source docs/outbox, Search index docs, Orchestrator
-     requests/steps, Keys user_keys. Exact fields are in `docs/implementation.md`.
-   - Add `make migrate` and make it idempotent/re-runnable.
-4. **Health and readiness**
-   - `/healthz` is process liveness.
-   - `/readyz` pings the service's own database(s) and returns 503 on failure.
-   - Compose healthchecks use these endpoints. Search checks both DBs; keys checks DB and
-     ledger readability.
-5. **Makefile**
-   - Target contract: `up`, `down`, `ps`, `logs`, `health`, `migrate`, `seed`, `test`,
-     `integration`, `correctness`, `demo`, `fmt`, `vet`.
-   - M0 must make `up`, `health`, `migrate`, and `seed` real. Targets for later milestones
-     may exist as clear placeholders that fail with "not implemented until Mx".
-6. **Seed**
-   - Deterministic synthetic demo user (fixed UUID, clearly fake PII) in Profile, Orders,
-     and Search source. Use direct SQL for M0; later milestones can replace it with API
-     calls.
-   - Seed must be safe to rerun: reset the demo rows, not the whole cluster.
-   - Do not add a backup/key fixture until M5; the key service does not exist yet.
-7. **Acceptance**
-   - `make up` starts all services; every `/healthz` and `/readyz` is green.
-   - `make migrate` succeeds from a clean volume.
-   - `make seed` creates the demo user and is idempotent.
-   - `make test` and `go vet ./...` pass (even if tests are only smoke tests at M0).
-8. **Finish**
-   - Update this handoff: mark M0 done, record commands that pass, list M1 as next.
-   - Commit in logical slices (for example `build: scaffold Go module and services`,
-     `build: add Postgres topology`, `feat(health): add health endpoints`,
-     `chore(seed): add demo fixtures`, `docs(handoff): record M0`). Push.
-   - Tell the user what to run, which ADR to read (ADR-001), and five interview questions.
+M0 decisions recorded in `docs/implementation.md`: Compose runs migrations automatically as
+a one-shot dependency before app services (so a clean `make up` is ready); `make migrate`
+reruns the same service idempotently; migrate uses per-database DSN env vars; `/readyz`
+performs the schema-table check.
 
-### M0 anti-goals
+Verified 2026-12-25 from a clean volume:
 
-- No deletion orchestration, fence handlers, outbox worker, key encryption, or evidence
-  signing yet. M0 is infrastructure and schema only.
-- Do not add a UI, auth system, Kubernetes manifests, external services, or a second
-  Postgres.
-- Do not redesign the scope. If a schema detail is genuinely underspecified, make the
-  smallest choice consistent with the ADRs and record it in the implementation doc.
+```text
+make up        # build image, start Postgres, run migrate, start 7 services
+make health    # every /healthz and /readyz green
+make migrate   # idempotent no-op rerun
+make seed      # deterministic; rerunning resets only demo rows
+make test
+go vet ./...
+```
+
+### Exact next step: M1
+
+Read ADR-002 and `docs/implementation.md` §5.1, §5.2, §7.1, §9 (M1). Implement M1 only:
+
+1. `internal/fence` helpers taking `pgx.Tx`: `AcquireForWrite`, `Install`,
+   `LockFencedForErase`; callers begin `READ COMMITTED` explicitly; zero-row select fails
+   closed; typed errors for fenced/not-fenced/epoch mismatch.
+2. Identity endpoints: `POST /internal/v1/tombstones`, `GET /internal/v1/tombstones/{user_id}`,
+   `POST /v1/sessions`; tombstone transaction installs fence epoch 1, inserts tombstone,
+   revokes active sessions; sessions store SHA-256 token hash only.
+3. Profile endpoints: `PUT/GET /v1/profiles/{user_id}`, `POST /internal/v1/users/{user_id}/fence`,
+   `POST .../erase`, `GET .../attestation`; fence check first; hard delete; erase locks
+   `user_fence FOR UPDATE` first and returns 0 rows on retry.
+4. Wire `make integration` and real-Postgres tests with deterministic barriers (no sleeps):
+   held pre-fence write commits then erase deletes it; post-fence write gets 409; erase
+   without fence fails closed. Keep unit smoke tests.
+5. Acceptance: delete the seeded demo user via Profile endpoints; post-fence write gets 409;
+   held pre-fence write is deleted; `gofmt`, `go vet ./...`, `make test`, `make integration`
+   pass; update handoff; commit and push; give user ADR-002 walkthrough, acceptance command,
+   five interview questions.
+
+Do not start M2.
 
 ## 7. Things that will bite if forgotten
 
