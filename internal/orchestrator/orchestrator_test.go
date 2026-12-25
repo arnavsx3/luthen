@@ -162,26 +162,35 @@ func TestCallServiceNetworkErrorHidesURLAndIsRetryable(t *testing.T) {
 
 func TestNewConfigValidationAndDefaults(t *testing.T) {
 	pool := &pgxpool.Pool{}
-	if _, err := New(nil, Config{IdentityURL: "http://i", ProfileURL: "http://p", OrdersURL: "http://o"}, nil); err == nil {
+	if _, err := New(nil, Config{IdentityURL: "http://i", ProfileURL: "http://p", OrdersURL: "http://o", SearchURL: "http://s"}, nil); err == nil {
 		t.Fatal("New with nil pool returned nil error")
 	}
-	if _, err := New(pool, Config{IdentityURL: "http://i", OrdersURL: "http://o"}, nil); err == nil {
+	if _, err := New(pool, Config{IdentityURL: "http://i", OrdersURL: "http://o", SearchURL: "http://s"}, nil); err == nil {
 		t.Fatal("New without ProfileURL returned nil error")
 	}
-	if _, err := New(pool, Config{IdentityURL: "http://i", ProfileURL: "http://p"}, nil); err == nil {
+	if _, err := New(pool, Config{IdentityURL: "http://i", ProfileURL: "http://p", SearchURL: "http://s"}, nil); err == nil {
 		t.Fatal("New without OrdersURL returned nil error")
+	}
+	if _, err := New(pool, Config{IdentityURL: "http://i", ProfileURL: "http://p", OrdersURL: "http://o"}, nil); err == nil {
+		t.Fatal("New without SearchURL returned nil error")
 	}
 	if _, err := New(pool, Config{
 		IdentityURL: "http://i",
 		ProfileURL:  "http://p",
 		OrdersURL:   "http://o",
+		SearchURL:   "http://s",
 		RetryBase:   time.Second,
 		RetryMax:    100 * time.Millisecond,
 	}, nil); err == nil {
 		t.Fatal("New with RetryMax < RetryBase returned nil error")
 	}
 
-	orch, err := New(pool, Config{IdentityURL: "http://i/", ProfileURL: "http://p/", OrdersURL: "http://o/"}, nil)
+	orch, err := New(pool, Config{
+		IdentityURL: "http://i/",
+		ProfileURL:  "http://p/",
+		OrdersURL:   "http://o/",
+		SearchURL:   "http://s/",
+	}, nil)
 	if err != nil {
 		t.Fatalf("New with defaults: %v", err)
 	}
@@ -193,11 +202,12 @@ func TestNewConfigValidationAndDefaults(t *testing.T) {
 		cfg.PollInterval != defaultPollInterval {
 		t.Fatalf("default config not applied: %+v", cfg)
 	}
-	if cfg.IdentityURL != "http://i" || cfg.ProfileURL != "http://p" || cfg.OrdersURL != "http://o" {
+	if cfg.IdentityURL != "http://i" || cfg.ProfileURL != "http://p" ||
+		cfg.OrdersURL != "http://o" || cfg.SearchURL != "http://s" {
 		t.Fatalf("URLs not trimmed: %+v", cfg)
 	}
-	if got := len(orch.worker.plan); got != 5 {
-		t.Fatalf("plan length = %d, want 5", got)
+	if got := len(orch.worker.plan); got != 7 {
+		t.Fatalf("plan length = %d, want 7", got)
 	}
 	wantPlan := []struct {
 		name     string
@@ -206,8 +216,10 @@ func TestNewConfigValidationAndDefaults(t *testing.T) {
 		{"tombstone_identity", 1},
 		{"fence_profile", 2},
 		{"fence_orders", 3},
+		{"fence_search", 4},
 		{"delete_profile", 5},
 		{"anonymize_orders", 6},
+		{"evict_search", 7},
 	}
 	for i, want := range wantPlan {
 		got := orch.worker.plan[i]
