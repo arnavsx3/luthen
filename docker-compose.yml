@@ -74,6 +74,12 @@ services:
       PORT: "8080"
       DATABASE_URL: postgres://orchestrator_app:${ORCHESTRATOR_APP_PASSWORD:-luthen_orchestrator_dev}@postgres:5432/orchestrator?sslmode=disable
       POLICY_MANIFEST_PATH: /config/policy-manifest.json
+      IDENTITY_URL: http://identity:8081
+      PROFILE_URL: http://profile:8082
+      ORCH_MAX_ATTEMPTS: ${ORCH_MAX_ATTEMPTS:-5}
+      ORCH_RETRY_BASE: ${ORCH_RETRY_BASE:-200ms}
+      ORCH_RETRY_MAX: ${ORCH_RETRY_MAX:-5s}
+      ORCH_LEASE_DURATION: ${ORCH_LEASE_DURATION:-30s}
     ports:
       - "127.0.0.1:8080:8080"
     volumes:
