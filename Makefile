@@ -26,9 +26,14 @@ seed:
 test:
 	go test ./...
 
+IDENTITY_TEST_DATABASE_URL ?= postgres://identity_app:luthen_identity_dev@127.0.0.1:5432/identity?sslmode=disable
+PROFILE_TEST_DATABASE_URL ?= postgres://profile_app:luthen_profile_dev@127.0.0.1:5432/profile?sslmode=disable
+
 integration:
-	@echo "integration: not implemented until M1" >&2
-	@exit 1
+	@docker compose ps --status running --services | grep -qx postgres || { echo "integration: postgres is not running; run 'make up' first" >&2; exit 1; }
+	IDENTITY_TEST_DATABASE_URL='$(IDENTITY_TEST_DATABASE_URL)' \
+	PROFILE_TEST_DATABASE_URL='$(PROFILE_TEST_DATABASE_URL)' \
+	go test -p 1 -tags=integration ./...
 
 correctness:
 	@echo "correctness: not implemented until M7" >&2

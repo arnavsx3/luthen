@@ -6,7 +6,8 @@ Luthen is a distributed data deletion orchestrator. One request deletes or anony
 
 Named after Luthen Rael from *Andor* — a spymaster who erases identities and keeps the receipts.
 
-**Status:** M0 complete — local stack, migrations, health checks, and deterministic seed are in place. M1 is next.
+**Status:** M1 complete — fence protocol, Identity tombstone/sessions, and Profile
+fence/write/erase/attestation are verified. M2 is next.
 
 ## Why
 
@@ -100,13 +101,15 @@ Each service owns its own Postgres database. The only cross-service state is the
 
 ## Getting started
 
-Run the M0 local stack (Docker and Go 1.27 required):
+Run the local stack (Docker and Go 1.27 required):
 
 ```bash
 make up        # build, start Postgres, migrate, start services
 make health    # check /healthz and /readyz on all seven services
 make seed      # reset and insert the synthetic demo fixture
 make test
+make integration
+./scripts/acceptance-m1.sh
 go vet ./...
 ```
 
