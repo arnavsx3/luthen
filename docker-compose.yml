@@ -1,0 +1,190 @@
+name: luthen
+
+x-luthen-service: &luthen-service
+  image: luthen:local
+  build:
+    context: .
+  restart: unless-stopped
+  networks:
+    - internal
+
+x-healthcheck: &healthcheck
+  interval: 3s
+  timeout: 3s
+  retries: 20
+  start_period: 5s
+
+x-postgres-dependency: &postgres-dependency
+  postgres:
+    condition: service_healthy
+  migrate:
+    condition: service_completed_successfully
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-luthen_dev_password}
+      POSTGRES_DB: postgres
+      IDENTITY_APP_PASSWORD: ${IDENTITY_APP_PASSWORD:-luthen_identity_dev}
+      PROFILE_APP_PASSWORD: ${PROFILE_APP_PASSWORD:-luthen_profile_dev}
+      ORDERS_APP_PASSWORD: ${ORDERS_APP_PASSWORD:-luthen_orders_dev}
+      SEARCH_SOURCE_APP_PASSWORD: ${SEARCH_SOURCE_APP_PASSWORD:-luthen_search_source_dev}
+      SEARCH_INDEX_APP_PASSWORD: ${SEARCH_INDEX_APP_PASSWORD:-luthen_search_index_dev}
+      ORCHESTRATOR_APP_PASSWORD: ${ORCHESTRATOR_APP_PASSWORD:-luthen_orchestrator_dev}
+      KEYS_APP_PASSWORD: ${KEYS_APP_PASSWORD:-luthen_keys_dev}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./scripts/postgres-init.sh:/docker-entrypoint-initdb.d/10-init-databases.sh:ro
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+    networks:
+      - internal
+
+  migrate:
+    <<: *luthen-service
+    restart: "no"
+    command: ["/app/bin/migrate"]
+    environment:
+      MIGRATIONS_DIR: /app/migrations
+      IDENTITY_DATABASE_URL: postgres://identity_app:${IDENTITY_APP_PASSWORD:-luthen_identity_dev}@postgres:5432/identity?sslmode=disable
+      PROFILE_DATABASE_URL: postgres://profile_app:${PROFILE_APP_PASSWORD:-luthen_profile_dev}@postgres:5432/profile?sslmode=disable
+      ORDERS_DATABASE_URL: postgres://orders_app:${ORDERS_APP_PASSWORD:-luthen_orders_dev}@postgres:5432/orders?sslmode=disable
+      SEARCH_SOURCE_DSN: postgres://search_source_app:${SEARCH_SOURCE_APP_PASSWORD:-luthen_search_source_dev}@postgres:5432/search_source?sslmode=disable
+      SEARCH_INDEX_DSN: postgres://search_index_app:${SEARCH_INDEX_APP_PASSWORD:-luthen_search_index_dev}@postgres:5432/search_index?sslmode=disable
+      ORCHESTRATOR_DATABASE_URL: postgres://orchestrator_app:${ORCHESTRATOR_APP_PASSWORD:-luthen_orchestrator_dev}@postgres:5432/orchestrator?sslmode=disable
+      KEYS_DATABASE_URL: postgres://keys_app:${KEYS_APP_PASSWORD:-luthen_keys_dev}@postgres:5432/keys?sslmode=disable
+    volumes:
+      - ./migrations:/app/migrations:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - internal
+
+  orchestrator:
+    <<: *luthen-service
+    command: ["/app/bin/orchestrator"]
+    environment:
+      PORT: "8080"
+      DATABASE_URL: postgres://orchestrator_app:${ORCHESTRATOR_APP_PASSWORD:-luthen_orchestrator_dev}@postgres:5432/orchestrator?sslmode=disable
+      POLICY_MANIFEST_PATH: /config/policy-manifest.json
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./config:/config:ro
+    depends_on: *postgres-dependency
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD-SHELL", "wget -q -T 2 -O /dev/null http://127.0.0.1:8080/healthz && wget -q -T 2 -O /dev/null http://127.0.0.1:8080/readyz"]
+
+  identity:
+    <<: *luthen-service
+    command: ["/app/bin/identity"]
+    environment:
+      PORT: "8081"
+      DATABASE_URL: postgres://identity_app:${IDENTITY_APP_PASSWORD:-luthen_identity_dev}@postgres:5432/identity?sslmode=disable
+    ports:
+      - "127.0.0.1:8081:8081"
+    depends_on: *postgres-dependency
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD-SHELL", "wget -q -T 2 -O /dev/null http://127.0.0.1:8081/healthz && wget -q -T 2 -O /dev/null http://127.0.0.1:8081/readyz"]
+
+  profile:
+    <<: *luthen-service
+    command: ["/app/bin/profile"]
+    environment:
+      PORT: "8082"
+      DATABASE_URL: postgres://profile_app:${PROFILE_APP_PASSWORD:-luthen_profile_dev}@postgres:5432/profile?sslmode=disable
+    ports:
+      - "127.0.0.1:8082:8082"
+    depends_on: *postgres-dependency
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD-SHELL", "wget -q -T 2 -O /dev/null http://127.0.0.1:8082/healthz && wget -q -T 2 -O /dev/null http://127.0.0.1:8082/readyz"]
+
+  orders:
+    <<: *luthen-service
+    command: ["/app/bin/orders"]
+    environment:
+      PORT: "8083"
+      DATABASE_URL: postgres://orders_app:${ORDERS_APP_PASSWORD:-luthen_orders_dev}@postgres:5432/orders?sslmode=disable
+    ports:
+      - "127.0.0.1:8083:8083"
+    depends_on: *postgres-dependency
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD-SHELL", "wget -q -T 2 -O /dev/null http://127.0.0.1:8083/healthz && wget -q -T 2 -O /dev/null http://127.0.0.1:8083/readyz"]
+
+  search:
+    <<: *luthen-service
+    command: ["/app/bin/search"]
+    environment:
+      PORT: "8084"
+      SEARCH_SOURCE_DSN: postgres://search_source_app:${SEARCH_SOURCE_APP_PASSWORD:-luthen_search_source_dev}@postgres:5432/search_source?sslmode=disable
+      SEARCH_INDEX_DSN: postgres://search_index_app:${SEARCH_INDEX_APP_PASSWORD:-luthen_search_index_dev}@postgres:5432/search_index?sslmode=disable
+    ports:
+      - "127.0.0.1:8084:8084"
+    depends_on: *postgres-dependency
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD-SHELL", "wget -q -T 2 -O /dev/null http://127.0.0.1:8084/healthz && wget -q -T 2 -O /dev/null http://127.0.0.1:8084/readyz"]
+
+  keys:
+    <<: *luthen-service
+    command: ["/app/bin/keys"]
+    environment:
+      PORT: "8085"
+      DATABASE_URL: postgres://keys_app:${KEYS_APP_PASSWORD:-luthen_keys_dev}@postgres:5432/keys?sslmode=disable
+      LEDGER_PATH: /var/lib/luthen/ledger/revocations.log
+      LUTHEN_KEK_B64: ${LUTHEN_KEK_B64:-}
+    ports:
+      - "127.0.0.1:8085:8085"
+    volumes:
+      - ledger:/var/lib/luthen/ledger
+    depends_on: *postgres-dependency
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD-SHELL", "wget -q -T 2 -O /dev/null http://127.0.0.1:8085/healthz && wget -q -T 2 -O /dev/null http://127.0.0.1:8085/readyz"]
+
+  verifier:
+    <<: *luthen-service
+    command: ["/app/bin/verifier"]
+    environment:
+      PORT: "8086"
+      POLICY_MANIFEST_PATH: /config/policy-manifest.json
+    ports:
+      - "127.0.0.1:8086:8086"
+    volumes:
+      - ./config:/config:ro
+    depends_on: *postgres-dependency
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD-SHELL", "wget -q -T 2 -O /dev/null http://127.0.0.1:8086/healthz && wget -q -T 2 -O /dev/null http://127.0.0.1:8086/readyz"]
+
+  luthen:
+    <<: *luthen-service
+    restart: "no"
+    command: ["/app/bin/luthen"]
+    environment:
+      ORCHESTRATOR_URL: http://orchestrator:8080
+      KEYS_URL: http://keys:8085
+      BLOB_ROOT: /var/lib/luthen/blobs
+    volumes:
+      - blobs:/var/lib/luthen/blobs
+    depends_on: *postgres-dependency
+
+volumes:
+  pgdata:
+  ledger:
+  blobs:
+
+networks:
+  internal:
+    driver: bridge
