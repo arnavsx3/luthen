@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -477,5 +478,237 @@ func TestOrdersEraseWithoutFenceFailsClosedHTTP(t *testing.T) {
 	}
 	if activeStatus != "active" || activeEpoch != 0 {
 		t.Fatalf("fence after rejected erase = (%q, %d), want (active, 0)", activeStatus, activeEpoch)
+	}
+}
+
+func waitForResult(t *testing.T, ch <-chan httpResult, what string) httpResult {
+	t.Helper()
+	select {
+	case res := <-ch:
+		if res.err != nil {
+			t.Fatalf("%s request failed: %v", what, res.err)
+		}
+		return res
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+		return httpResult{}
+	}
+}
+
+func TestHeldPreFenceCustomerWriteBlocksFenceThenGetsAnonymized(t *testing.T) {
+	pool := testutil.OpenPool(t, "ORDERS_TEST_DATABASE_URL", "orders")
+	userID := testutil.MustUUID(t)
+	requestID := testutil.MustUUID(t)
+	writeHeld := make(chan struct{})
+	releaseWrite := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(releaseWrite) })
+	}
+	defer release()
+
+	server := newOrdersTestServer(t, pool, func(svc *Service) {
+		svc.hooks.afterCustomerWrite = func(ctx context.Context, id pgtype.UUID) {
+			if id != userID {
+				return
+			}
+			close(writeHeld)
+			select {
+			case <-releaseWrite:
+			case <-ctx.Done():
+			}
+		}
+	})
+
+	customerPath := server.URL + "/v1/customers/" + userID.String()
+	writeDone := make(chan httpResult, 1)
+	go func() {
+		status, body, err := doJSONRequest(server.Client(), http.MethodPut, customerPath, map[string]any{
+			"email":     "held@example.test",
+			"full_name": "Held Writer",
+			"phone":     "+1-555-0133",
+		})
+		writeDone <- httpResult{status: status, body: body, err: err}
+	}()
+
+	select {
+	case <-writeHeld:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for pre-fence customer write to acquire its fence lock")
+	}
+
+	fenceDone := make(chan httpResult, 1)
+	go func() {
+		status, body, err := doJSONRequest(server.Client(), http.MethodPost,
+			server.URL+"/internal/v1/users/"+userID.String()+"/fence",
+			map[string]any{"epoch": 1, "request_id": requestID.String()})
+		fenceDone <- httpResult{status: status, body: body, err: err}
+	}()
+
+	testutil.WaitForFenceLockWait(t, pool)
+	select {
+	case res := <-fenceDone:
+		t.Fatalf("fence request completed while pre-fence write held lock: status=%d body=%s err=%v",
+			res.status, res.body, res.err)
+	default:
+	}
+
+	release()
+	writeRes := waitForResult(t, writeDone, "pre-fence customer write")
+	if writeRes.status != http.StatusOK {
+		t.Fatalf("pre-fence write status = %d, want 200; body=%s", writeRes.status, writeRes.body)
+	}
+	fenceRes := waitForResult(t, fenceDone, "fence install")
+	if fenceRes.status != http.StatusOK {
+		t.Fatalf("fence status = %d, want 200; body=%s", fenceRes.status, fenceRes.body)
+	}
+
+	status, body := mustJSONRequest(t, server.Client(), http.MethodPut, customerPath, map[string]any{
+		"email":     "blocked@example.test",
+		"full_name": "Blocked",
+		"phone":     "+1-555-0199",
+	})
+	assertErrorCode(t, status, body, http.StatusConflict, "fenced")
+
+	status, body = mustJSONRequest(t, server.Client(), http.MethodPost,
+		server.URL+"/internal/v1/users/"+userID.String()+"/erase",
+		map[string]any{"epoch": 1, "request_id": requestID.String()})
+	if status != http.StatusOK {
+		t.Fatalf("POST erase status = %d, want 200; body=%s", status, body)
+	}
+	var eraseResp eraseHTTPResponse
+	decodeJSONBody(t, body, &eraseResp)
+	if !eraseResp.Anonymized || eraseResp.RetainedRecords != 0 {
+		t.Fatalf("POST erase = %+v, want anonymized with 0 retained", eraseResp)
+	}
+
+	var email *string
+	var anonymizedAt *string
+	if err := pool.QueryRow(context.Background(), `
+		SELECT email, anonymized_at::text FROM customers WHERE user_id = $1
+	`, userID).Scan(&email, &anonymizedAt); err != nil {
+		t.Fatalf("read anonymized customer: %v", err)
+	}
+	if email != nil || anonymizedAt == nil {
+		t.Fatalf("held pre-fence write not anonymized: email=%v anonymized_at=%v", email, anonymizedAt)
+	}
+	att := attestationFor(t, server.Client(), server.URL, userID)
+	if att.ResidualPII != 0 || att.RetainedRecords != 0 || att.BrokenReferences != 0 {
+		t.Fatalf("attestation after erase = %+v", att)
+	}
+}
+
+func TestHeldPreFenceOrderWriteBlocksFenceThenGetsAnonymized(t *testing.T) {
+	pool := testutil.OpenPool(t, "ORDERS_TEST_DATABASE_URL", "orders")
+	userID := testutil.MustUUID(t)
+	requestID := testutil.MustUUID(t)
+
+	writeHeld := make(chan struct{})
+	releaseWrite := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(releaseWrite) })
+	}
+	defer release()
+
+	server := newOrdersTestServer(t, pool, func(svc *Service) {
+		svc.hooks.afterOrderWrite = func(ctx context.Context, customerID pgtype.UUID) {
+			if customerID != userID {
+				return
+			}
+			close(writeHeld)
+			select {
+			case <-releaseWrite:
+			case <-ctx.Done():
+			}
+		}
+	})
+	createCustomer(t, server.Client(), server.URL, userID,
+		"synthetic.customer@example.test", "Synthetic Customer", "+1-555-0100")
+
+	orderDone := make(chan httpResult, 1)
+	go func() {
+		status, body, err := doJSONRequest(server.Client(), http.MethodPost, server.URL+"/v1/orders", map[string]any{
+			"customer_id":      userID.String(),
+			"amount_cents":     2599,
+			"currency":         "USD",
+			"status":           "paid",
+			"shipping_name":    "Synthetic Customer",
+			"shipping_address": "1 Synthetic Street, Testville",
+		})
+		orderDone <- httpResult{status: status, body: body, err: err}
+	}()
+
+	select {
+	case <-writeHeld:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for pre-fence order write to acquire its fence lock")
+	}
+
+	fenceDone := make(chan httpResult, 1)
+	go func() {
+		status, body, err := doJSONRequest(server.Client(), http.MethodPost,
+			server.URL+"/internal/v1/users/"+userID.String()+"/fence",
+			map[string]any{"epoch": 1, "request_id": requestID.String()})
+		fenceDone <- httpResult{status: status, body: body, err: err}
+	}()
+
+	testutil.WaitForFenceLockWait(t, pool)
+	select {
+	case res := <-fenceDone:
+		t.Fatalf("fence request completed while pre-fence order write held lock: status=%d body=%s err=%v",
+			res.status, res.body, res.err)
+	default:
+	}
+
+	release()
+	orderRes := waitForResult(t, orderDone, "pre-fence order write")
+	if orderRes.status != http.StatusCreated {
+		t.Fatalf("pre-fence order status = %d, want 201; body=%s", orderRes.status, orderRes.body)
+	}
+	fenceRes := waitForResult(t, fenceDone, "fence install")
+	if fenceRes.status != http.StatusOK {
+		t.Fatalf("fence status = %d, want 200; body=%s", fenceRes.status, fenceRes.body)
+	}
+
+	status, body := mustJSONRequest(t, server.Client(), http.MethodPost, server.URL+"/v1/orders", map[string]any{
+		"customer_id":      userID.String(),
+		"amount_cents":     9999,
+		"currency":         "USD",
+		"status":           "paid",
+		"shipping_name":    "Blocked",
+		"shipping_address": "Blocked",
+	})
+	assertErrorCode(t, status, body, http.StatusConflict, "fenced")
+
+	before := financialSignature(t, pool, userID)
+	status, body = mustJSONRequest(t, server.Client(), http.MethodPost,
+		server.URL+"/internal/v1/users/"+userID.String()+"/erase",
+		map[string]any{"epoch": 1, "request_id": requestID.String()})
+	if status != http.StatusOK {
+		t.Fatalf("POST erase status = %d, want 200; body=%s", status, body)
+	}
+	var eraseResp eraseHTTPResponse
+	decodeJSONBody(t, body, &eraseResp)
+	if !eraseResp.Anonymized || eraseResp.RetainedRecords != 1 {
+		t.Fatalf("POST erase = %+v, want anonymized with 1 retained", eraseResp)
+	}
+
+	var rows, residual int64
+	if err := pool.QueryRow(context.Background(), `
+		SELECT count(*), count(*) FILTER (WHERE shipping_name IS NOT NULL OR shipping_address IS NOT NULL)
+		FROM orders WHERE customer_id = $1
+	`, userID).Scan(&rows, &residual); err != nil {
+		t.Fatalf("read retained orders: %v", err)
+	}
+	if rows != 1 || residual != 0 {
+		t.Fatalf("retained orders rows=%d residual_shipping=%d, want 1 and 0", rows, residual)
+	}
+	if got := financialSignature(t, pool, userID); got != before {
+		t.Fatalf("anonymize changed order financial fields: before=%s after=%s", before, got)
+	}
+	att := attestationFor(t, server.Client(), server.URL, userID)
+	if att.ResidualPII != 0 || att.RetainedRecords != 1 || att.BrokenReferences != 0 {
+		t.Fatalf("attestation after erase = %+v", att)
 	}
 }
