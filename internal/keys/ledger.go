@@ -454,10 +454,12 @@ func cloneRevocation(revocation Revocation) Revocation {
 	return revocation
 }
 
-// Close closes the ledger file handle.
+// Close closes the ledger file handle. Repeated calls are safe.
 func (l *Ledger) Close() error {
 	if l == nil || l.file == nil {
 		return nil
 	}
-	return l.file.Close()
+	file := l.file
+	l.file = nil
+	return file.Close()
 }
