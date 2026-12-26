@@ -1,4 +1,4 @@
-.PHONY: up down ps logs health migrate seed test integration correctness demo fmt vet
+.PHONY: up down ps logs health migrate seed secrets test integration correctness demo fmt vet
 
 COMPOSE ?= docker compose
 
@@ -22,6 +22,9 @@ migrate:
 
 seed:
 	./scripts/seed.sh
+
+secrets:
+	./scripts/generate-secrets.sh
 
 test:
 	go test ./...
