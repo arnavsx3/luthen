@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -506,5 +507,174 @@ func TestKeysKeyDBRestoreStillDeniesIntegration(t *testing.T) {
 		view.LedgerIndex != revocation.LedgerIndex || view.LedgerHash != revocation.LedgerHash {
 		t.Fatalf("revocation after restore = %+v, want index %d hash %s",
 			view, revocation.LedgerIndex, revocation.LedgerHash)
+	}
+}
+
+func TestKeysTornTailRecoveryAndEarlierCorruptionIntegration(t *testing.T) {
+	pool := testutil.OpenPool(t, "KEYS_TEST_DATABASE_URL", "keys")
+	path := filepath.Join(t.TempDir(), "revocations.log")
+	ctx := context.Background()
+
+	userA := mustTestUUID(t)
+	userB := mustTestUUID(t)
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM user_keys WHERE user_id IN ($1, $2)`, userA, userB)
+	})
+	svc, ledger := openIntegrationService(t, pool, path)
+	materialA, err := svc.GetOrCreateDEK(ctx, userA)
+	if err != nil {
+		t.Fatalf("GetOrCreateDEK A: %v", err)
+	}
+	revA, err := svc.Revoke(ctx, userA, mustTestUUID(t), 1)
+	if err != nil {
+		t.Fatalf("Revoke A: %v", err)
+	}
+	if err := ledger.Close(); err != nil {
+		t.Fatalf("close ledger: %v", err)
+	}
+	original, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read ledger: %v", err)
+	}
+
+	// Simulate a torn append at EOF: startup verifies the chain, truncates the
+	// invalid fragment, and fsyncs the repaired file.
+	torn := append(append([]byte(nil), original...), []byte(`{"index":2,"prev_hash":"`)...)
+	if err := os.WriteFile(path, torn, 0o600); err != nil {
+		t.Fatalf("write torn ledger: %v", err)
+	}
+	if err := ValidateLedgerFile(path); err == nil {
+		t.Fatal("ValidateLedgerFile accepted torn EOF before recovery")
+	}
+	recoveredSvc, recoveredLedger := openIntegrationService(t, pool, path)
+	repaired, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read repaired ledger: %v", err)
+	}
+	if !bytes.Equal(repaired, original) {
+		t.Fatalf("recovered ledger bytes = %q, want %q", repaired, original)
+	}
+	if err := recoveredSvc.Reconcile(ctx); err != nil {
+		t.Fatalf("reconcile recovered service: %v", err)
+	}
+	gotA, ok, err := recoveredSvc.Revocation(ctx, userA)
+	if err != nil || !ok || gotA.LedgerHash != revA.LedgerHash || gotA.LedgerIndex != 1 {
+		t.Fatalf("recovered revocation A = (%+v, %t, %v), want %+v", gotA, ok, err, revA)
+	}
+	_, err = recoveredSvc.Unwrap(ctx, userA, materialA.KeyID)
+	requireSentinel(t, "Unwrap A after torn-tail recovery", err, ErrUserRevoked)
+
+	// A new revocation chains onto index 1 after recovery.
+	materialB, err := recoveredSvc.GetOrCreateDEK(ctx, userB)
+	if err != nil {
+		t.Fatalf("GetOrCreateDEK B: %v", err)
+	}
+	if _, err := recoveredSvc.Unwrap(ctx, userB, materialB.KeyID); err != nil {
+		t.Fatalf("Unwrap B before revoke: %v", err)
+	}
+	revB, err := recoveredSvc.Revoke(ctx, userB, mustTestUUID(t), 1)
+	if err != nil {
+		t.Fatalf("Revoke B: %v", err)
+	}
+	if revB.LedgerIndex != 2 {
+		t.Fatalf("Revoke B ledger index = %d, want 2", revB.LedgerIndex)
+	}
+	if err := recoveredLedger.Close(); err != nil {
+		t.Fatalf("close recovered ledger: %v", err)
+	}
+
+	// Corruption in an earlier record must fail startup and must not mutate or
+	// truncate the file.
+	validTwo, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read two-record ledger: %v", err)
+	}
+	corrupt := append([]byte(nil), validTwo...)
+	corrupt[70] ^= 0x01
+	if err := os.WriteFile(path, corrupt, 0o600); err != nil {
+		t.Fatalf("write mid-file corruption: %v", err)
+	}
+	if _, err := OpenLedger(path); err == nil {
+		t.Fatal("OpenLedger accepted corruption before the final record")
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read corrupt ledger: %v", err)
+	}
+	if !bytes.Equal(after, corrupt) {
+		t.Fatal("failed startup mutated a mid-file corrupt ledger")
+	}
+}
+
+func TestKeysMutexSerializationIntegration(t *testing.T) {
+	pool := testutil.OpenPool(t, "KEYS_TEST_DATABASE_URL", "keys")
+	path := filepath.Join(t.TempDir(), "revocations.log")
+	svc, _ := openIntegrationService(t, pool, path)
+	ctx := context.Background()
+
+	userID := mustTestUUID(t)
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM user_keys WHERE user_id = $1`, userID)
+	})
+
+	paused := make(chan struct{})
+	release := make(chan struct{})
+	svc.hooks.beforeLedgerAppend = func(context.Context, pgtype.UUID) {
+		close(paused)
+		<-release
+	}
+	type revokeResult struct {
+		revocation Revocation
+		err        error
+	}
+	revokeDone := make(chan revokeResult, 1)
+	requestID := mustTestUUID(t)
+	go func() {
+		revocation, err := svc.Revoke(ctx, userID, requestID, 1)
+		revokeDone <- revokeResult{revocation: revocation, err: err}
+	}()
+
+	select {
+	case <-paused:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for revoke to pause under the key mutex")
+	}
+	// Revoke holds the single key mutex before the ledger append.
+	if svc.mu.TryLock() {
+		svc.mu.Unlock()
+		t.Fatal("revoke did not hold the key mutex before appending to the ledger")
+	}
+
+	// A concurrent get-or-create cannot linearize before the in-flight revoke.
+	getStarted := make(chan struct{})
+	getDone := make(chan error, 1)
+	go func() {
+		close(getStarted)
+		_, err := svc.GetOrCreateDEK(ctx, userID)
+		getDone <- err
+	}()
+	<-getStarted
+	close(release)
+
+	result := <-revokeDone
+	if result.err != nil {
+		t.Fatalf("Revoke: %v", result.err)
+	}
+	if result.revocation.LedgerIndex != 1 {
+		t.Fatalf("revoke ledger index = %d, want 1", result.revocation.LedgerIndex)
+	}
+	requireSentinel(t, "concurrent GetOrCreateDEK", <-getDone, ErrUserRevoked)
+	if countUserKeys(t, pool, userID) != 0 {
+		t.Fatal("concurrent get-or-create minted a live key for a revoked user")
+	}
+	if lines := ledgerLineCount(t, path); lines != 1 {
+		t.Fatalf("ledger lines after serialized revoke = %d, want 1", lines)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read ledger: %v", err)
+	}
+	if strings.Count(string(data), "\n") != 1 {
+		t.Fatalf("unexpected ledger content: %q", data)
 	}
 }
