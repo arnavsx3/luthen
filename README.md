@@ -6,10 +6,10 @@ Luthen is a distributed data deletion orchestrator. One request deletes or anony
 
 Named after Luthen Rael from *Andor* — a spymaster who erases identities and keeps the receipts.
 
-**Status:** M4 complete — Search source, metadata-only outbox, derived index with its own
-fence, worker, and orchestrator steps 4 (`fence_search`) and 7 (`evict_search`) are
-verified alongside all prior steps. M5 (Keys, revocation ledger, and encrypted
-backup/restore) is next.
+**Status:** M5 complete — Keys service with ledger-first scoped key revocation, orchestrator
+step 8 (`revoke_keys`), encrypted backup/restore helper and CLI, local `BlobStore`, key-DB
+backup/restore scripts, and torn-EOF recovery are verified alongside all prior steps. M6
+(Verifier, signed evidence, offline verify CLI) is next.
 
 ## Why
 
@@ -89,8 +89,8 @@ Each service owns its own Postgres database. The only cross-service state is the
 | M2 | Orchestrator state machine + idempotency |
 | M3 | Orders anonymize + retain |
 | M4 | Search source + outbox + worker + derived index |
-| M5 | Keys + revocation ledger + encrypted backups |
-| M6 | Verifier + signed evidence |
+| M5 | Keys + revocation ledger + encrypted backups | Done |
+| M6 | Verifier + signed evidence | Next |
 | M7 | Demo, README, tests, resume bullets |
 
 ## Documentation
@@ -111,9 +111,12 @@ make health    # check /healthz and /readyz on all seven services
 make seed      # reset and insert the synthetic demo fixture
 make test
 make integration
-./scripts/acceptance-m4.sh
+./scripts/acceptance-m5.sh
 go vet ./...
 ```
+
+Local secrets: clean-checkout Compose starts with a documented local-dev default KEK.
+Run `make secrets` to generate a random `LUTHEN_KEK_B64` into gitignored `.env` (mode 600).
 
 ## Name
 

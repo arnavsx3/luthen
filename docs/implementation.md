@@ -1,6 +1,6 @@
 # Implementation guide
 
-**Status:** design accepted; **M4 complete** (Search source/outbox/worker/derived index, orchestrator steps 4 and 7; all seven current steps). M5 is next.
+**Status:** design accepted; **M5 complete** (Keys service, ledger-first scoped key revocation, orchestrator step 8, encrypted backup/restore and key-DB restore scripts; all eight current steps). M6 is next.
 **Audience:** whoever is building the next milestone.
 **Read first:** [Architecture](architecture.md) and [AGENTS.md](../AGENTS.md). The ADRs are
 linked throughout.
@@ -921,7 +921,7 @@ retained records exist, residual PII 0; retrying erase does not mutate twice.
 **Acceptance:** delete user → source/outbox/index converge to 0 residual; a deliberately
 delayed stale upsert cannot resurrect a document.
 
-### M5 — Keys, ledger, encrypted backup/restore
+### M5 — Keys, ledger, encrypted backup/restore (complete)
 
 **ADR:** [006](adr/006-scoped-key-revocation.md) · **Depends on:** M4 (can be developed
 alongside with orchestrator step added when ready)
