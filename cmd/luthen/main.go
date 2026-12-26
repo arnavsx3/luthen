@@ -30,7 +30,7 @@ Commands:
   status    show a deletion request
   report    fetch a signed evidence report (not implemented until M6)
   verify    verify a report offline (not implemented until M6)
-  backup    create or restore an encrypted demo backup (not implemented until M5)
+  backup    create or restore an encrypted demo backup
 `
 
 func main() {
@@ -51,6 +51,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runRequest(args[1:], stdout, stderr)
 	case "status":
 		return runStatus(args[1:], stdout)
+	case "backup":
+		return runBackup(args[1:], stdout, stderr)
 	default:
 		return fmt.Errorf("command %q is not implemented yet", args[0])
 	}
