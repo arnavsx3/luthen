@@ -413,3 +413,98 @@ func TestKeysLedgerFirstCrashRecoveryIntegration(t *testing.T) {
 	_, err = restarted.UnwrapWrapped(ctx, userID, material.KeyID, wrapped)
 	requireSentinel(t, "UnwrapWrapped after restart", err, ErrUserRevoked)
 }
+
+func TestKeysKeyDBRestoreStillDeniesIntegration(t *testing.T) {
+	pool := testutil.OpenPool(t, "KEYS_TEST_DATABASE_URL", "keys")
+	path := filepath.Join(t.TempDir(), "revocations.log")
+	svc, ledger := openIntegrationService(t, pool, path)
+	ctx := context.Background()
+
+	userID := mustTestUUID(t)
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM user_keys WHERE user_id = $1`, userID)
+	})
+	material, err := svc.GetOrCreateDEK(ctx, userID)
+	if err != nil {
+		t.Fatalf("GetOrCreateDEK: %v", err)
+	}
+	var wrapped []byte
+	var createdAt time.Time
+	if err := pool.QueryRow(ctx, `
+		SELECT wrapped_dek, created_at FROM user_keys WHERE user_id = $1 AND key_id = $2
+	`, userID, material.KeyID).Scan(&wrapped, &createdAt); err != nil {
+		t.Fatalf("snapshot wrapped DEK row: %v", err)
+	}
+	revocation, err := svc.Revoke(ctx, userID, mustTestUUID(t), 1)
+	if err != nil {
+		t.Fatalf("Revoke: %v", err)
+	}
+	if countUserKeys(t, pool, userID) != 0 {
+		t.Fatal("live key row survived Revoke")
+	}
+
+	// Simulate restoring a key-DB dump taken while the user was active: the
+	// wrapped row returns, while the separate ledger volume is untouched.
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO user_keys (user_id, key_id, wrapped_dek, created_at)
+		VALUES ($1, $2, $3, $4)
+	`, userID, material.KeyID, wrapped, createdAt); err != nil {
+		t.Fatalf("restore snapshot key row: %v", err)
+	}
+	if countUserKeys(t, pool, userID) != 1 {
+		t.Fatal("restored key row is missing")
+	}
+
+	// Before restart, every operation consults the ledger first and denies.
+	_, err = svc.Unwrap(ctx, userID, material.KeyID)
+	requireSentinel(t, "Unwrap with restored row", err, ErrUserRevoked)
+	_, err = svc.GetOrCreateDEK(ctx, userID)
+	requireSentinel(t, "GetOrCreateDEK with restored row", err, ErrUserRevoked)
+	_, err = svc.UnwrapWrapped(ctx, userID, material.KeyID, wrapped)
+	requireSentinel(t, "UnwrapWrapped with restored row", err, ErrUserRevoked)
+	_, err = svc.Unwrap(ctx, userID, material.KeyID)
+	requireSentinel(t, "Unwrap with restored row", err, ErrUserRevoked)
+	if countUserKeys(t, pool, userID) != 1 {
+		t.Fatal("denied operation mutated the restored key row")
+	}
+
+	// Restart the key service against the restored DB and intact ledger.
+	if err := ledger.Close(); err != nil {
+		t.Fatalf("close ledger for restart: %v", err)
+	}
+	restarted, _ := openIntegrationService(t, pool, path)
+	if err := restarted.Reconcile(ctx); err != nil {
+		t.Fatalf("reconcile after key-DB restore: %v", err)
+	}
+	if countUserKeys(t, pool, userID) != 0 {
+		t.Fatal("reconciliation after key-DB restore did not delete the resurrected row")
+	}
+	_, err = restarted.Unwrap(ctx, userID, material.KeyID)
+	requireSentinel(t, "Unwrap after restore+restart", err, ErrUserRevoked)
+	_, err = restarted.GetOrCreateDEK(ctx, userID)
+	requireSentinel(t, "GetOrCreateDEK after restore+restart", err, ErrUserRevoked)
+	_, err = restarted.UnwrapWrapped(ctx, userID, material.KeyID, wrapped)
+	requireSentinel(t, "UnwrapWrapped after restore+restart", err, ErrUserRevoked)
+
+	// GET revocation still reports the durable ledger record.
+	server := integrationKeysServer(t, pool, restarted)
+	status, body := keysHTTP(t, server.Client(), http.MethodGet,
+		server.URL+"/internal/v1/users/"+userID.String()+"/revocation", nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET revocation after restore status = %d, want 200; body=%s", status, body)
+	}
+	var view struct {
+		UserID      pgtype.UUID `json:"user_id"`
+		Revoked     bool        `json:"revoked"`
+		LedgerIndex int64       `json:"ledger_index"`
+		LedgerHash  string      `json:"ledger_hash"`
+	}
+	if err := json.Unmarshal(body, &view); err != nil {
+		t.Fatalf("decode revocation after restore: %v", err)
+	}
+	if view.UserID != userID || !view.Revoked ||
+		view.LedgerIndex != revocation.LedgerIndex || view.LedgerHash != revocation.LedgerHash {
+		t.Fatalf("revocation after restore = %+v, want index %d hash %s",
+			view, revocation.LedgerIndex, revocation.LedgerHash)
+	}
+}
