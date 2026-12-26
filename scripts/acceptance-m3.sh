@@ -88,7 +88,7 @@ expect_status 200 "seeded orders attestation"
 expect_json '.service == "orders" and .residual_pii == 3 and .retained_records == 2 and .broken_references == 0' \
   "seeded orders residual counts"
 
-# Start the deletion request; it runs all seven registered steps.
+# Start the deletion request; it runs all eight registered steps.
 http_call "$ORCHESTRATOR_URL" POST "/v1/deletion-requests" \
   "{\"user_id\":\"${DEMO_USER_ID}\"}" "Idempotency-Key: ${KEY}"
 expect_status 202 "create deletion request"
@@ -114,7 +114,7 @@ done
 expect_status 200 "completed request status"
 expect_json '.status == "completed" and .tombstone_epoch == 1 and .last_error == null and .completed_at != null' \
   "completed request fields"
-expect_json '.steps | length == 7' "registered step count"
+expect_json '.steps | length == 8' "registered step count"
 expect_json '[.steps[] | {name, position, status}] == [
   {"name":"tombstone_identity","position":1,"status":"done"},
   {"name":"fence_profile","position":2,"status":"done"},
@@ -122,7 +122,8 @@ expect_json '[.steps[] | {name, position, status}] == [
   {"name":"fence_search","position":4,"status":"done"},
   {"name":"delete_profile","position":5,"status":"done"},
   {"name":"anonymize_orders","position":6,"status":"done"},
-  {"name":"evict_search","position":7,"status":"done"}
+  {"name":"evict_search","position":7,"status":"done"},
+  {"name":"revoke_keys","position":8,"status":"done"}
 ]' "registered step order and status"
 
 # Orders financial rows are retained unchanged.

@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -160,25 +162,88 @@ func TestCallServiceNetworkErrorHidesURLAndIsRetryable(t *testing.T) {
 	}
 }
 
+func TestKeysClientRevoke(t *testing.T) {
+	userID := pgtype.UUID{Bytes: [16]byte{1}, Valid: true}
+	requestID := pgtype.UUID{Bytes: [16]byte{2}, Valid: true}
+	epoch := int64(3)
+	goodHash := strings.Repeat("a", 64)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/internal/v1/users/"+userID.String()+"/revoke" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		var body revokeKeysRequest
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode revoke request: %v", err)
+		}
+		if body.RequestID != requestID || body.Epoch != epoch {
+			t.Errorf("revoke request = %+v, want request_id=%s epoch=%d", body, requestID.String(), epoch)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"user_id":"`+userID.String()+
+			`","revoked":true,"ledger_index":1,"ledger_hash":"`+goodHash+`"}`)
+	}))
+	defer server.Close()
+
+	client := &keysClient{http: server.Client(), baseURL: server.URL}
+	if err := client.Revoke(context.Background(), Request{
+		RequestID:      requestID,
+		UserID:         userID,
+		TombstoneEpoch: &epoch,
+	}); err != nil {
+		t.Fatalf("Revoke: %v", err)
+	}
+
+	// Missing epoch and malformed responses are non-retryable step failures.
+	if err := client.Revoke(context.Background(), Request{RequestID: requestID, UserID: userID}); err == nil {
+		t.Fatal("Revoke without epoch succeeded")
+	}
+	badBodies := []string{
+		`{"user_id":"` + userID.String() + `","revoked":false,"ledger_index":1,"ledger_hash":"` + goodHash + `"}`,
+		`{"user_id":"` + requestID.String() + `","revoked":true,"ledger_index":1,"ledger_hash":"` + goodHash + `"}`,
+		`{"user_id":"` + userID.String() + `","revoked":true,"ledger_index":0,"ledger_hash":"` + goodHash + `"}`,
+		`{"user_id":"` + userID.String() + `","revoked":true,"ledger_index":1,"ledger_hash":"short"}`,
+	}
+	for _, response := range badBodies {
+		badServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, response)
+		}))
+		err := (&keysClient{http: badServer.Client(), baseURL: badServer.URL}).Revoke(context.Background(), Request{
+			RequestID: requestID, UserID: userID, TombstoneEpoch: &epoch,
+		})
+		var stepErr *StepError
+		if !errors.As(err, &stepErr) || stepErr.Retryable {
+			badServer.Close()
+			t.Fatalf("Revoke with %s error = %#v, want non-retryable StepError", response, err)
+		}
+		badServer.Close()
+	}
+}
+
 func TestNewConfigValidationAndDefaults(t *testing.T) {
 	pool := &pgxpool.Pool{}
-	if _, err := New(nil, Config{IdentityURL: "http://i", ProfileURL: "http://p", OrdersURL: "http://o", SearchURL: "http://s"}, nil); err == nil {
+	if _, err := New(nil, Config{IdentityURL: "http://i", ProfileURL: "http://p", OrdersURL: "http://o", SearchURL: "http://s", KeysURL: "http://k"}, nil); err == nil {
 		t.Fatal("New with nil pool returned nil error")
 	}
-	if _, err := New(pool, Config{IdentityURL: "http://i", OrdersURL: "http://o", SearchURL: "http://s"}, nil); err == nil {
+	if _, err := New(pool, Config{IdentityURL: "http://i", OrdersURL: "http://o", SearchURL: "http://s", KeysURL: "http://k"}, nil); err == nil {
 		t.Fatal("New without ProfileURL returned nil error")
 	}
-	if _, err := New(pool, Config{IdentityURL: "http://i", ProfileURL: "http://p", SearchURL: "http://s"}, nil); err == nil {
+	if _, err := New(pool, Config{IdentityURL: "http://i", ProfileURL: "http://p", SearchURL: "http://s", KeysURL: "http://k"}, nil); err == nil {
 		t.Fatal("New without OrdersURL returned nil error")
 	}
-	if _, err := New(pool, Config{IdentityURL: "http://i", ProfileURL: "http://p", OrdersURL: "http://o"}, nil); err == nil {
+	if _, err := New(pool, Config{IdentityURL: "http://i", ProfileURL: "http://p", OrdersURL: "http://o", KeysURL: "http://k"}, nil); err == nil {
 		t.Fatal("New without SearchURL returned nil error")
+	}
+	if _, err := New(pool, Config{IdentityURL: "http://i", ProfileURL: "http://p", OrdersURL: "http://o", SearchURL: "http://s"}, nil); err == nil {
+		t.Fatal("New without KeysURL returned nil error")
 	}
 	if _, err := New(pool, Config{
 		IdentityURL: "http://i",
 		ProfileURL:  "http://p",
 		OrdersURL:   "http://o",
 		SearchURL:   "http://s",
+		KeysURL:     "http://k",
 		RetryBase:   time.Second,
 		RetryMax:    100 * time.Millisecond,
 	}, nil); err == nil {
@@ -190,6 +255,7 @@ func TestNewConfigValidationAndDefaults(t *testing.T) {
 		ProfileURL:  "http://p/",
 		OrdersURL:   "http://o/",
 		SearchURL:   "http://s/",
+		KeysURL:     "http://k/",
 	}, nil)
 	if err != nil {
 		t.Fatalf("New with defaults: %v", err)
@@ -203,11 +269,11 @@ func TestNewConfigValidationAndDefaults(t *testing.T) {
 		t.Fatalf("default config not applied: %+v", cfg)
 	}
 	if cfg.IdentityURL != "http://i" || cfg.ProfileURL != "http://p" ||
-		cfg.OrdersURL != "http://o" || cfg.SearchURL != "http://s" {
+		cfg.OrdersURL != "http://o" || cfg.SearchURL != "http://s" || cfg.KeysURL != "http://k" {
 		t.Fatalf("URLs not trimmed: %+v", cfg)
 	}
-	if got := len(orch.worker.plan); got != 7 {
-		t.Fatalf("plan length = %d, want 7", got)
+	if got := len(orch.worker.plan); got != 8 {
+		t.Fatalf("plan length = %d, want 8", got)
 	}
 	wantPlan := []struct {
 		name     string
@@ -220,6 +286,7 @@ func TestNewConfigValidationAndDefaults(t *testing.T) {
 		{"delete_profile", 5},
 		{"anonymize_orders", 6},
 		{"evict_search", 7},
+		{"revoke_keys", 8},
 	}
 	for i, want := range wantPlan {
 		got := orch.worker.plan[i]

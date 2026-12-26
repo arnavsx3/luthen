@@ -35,6 +35,7 @@ ORDERS_TEST_DATABASE_URL ?= postgres://orders_app:luthen_orders_dev@127.0.0.1:54
 SEARCH_SOURCE_TEST_DATABASE_URL ?= postgres://search_source_app:luthen_search_source_dev@127.0.0.1:5432/search_source?sslmode=disable
 SEARCH_INDEX_TEST_DATABASE_URL ?= postgres://search_index_app:luthen_search_index_dev@127.0.0.1:5432/search_index?sslmode=disable
 ORCHESTRATOR_TEST_DATABASE_URL ?= postgres://orchestrator_app:luthen_orchestrator_dev@127.0.0.1:5432/orchestrator?sslmode=disable
+KEYS_TEST_DATABASE_URL ?= postgres://keys_app:luthen_keys_dev@127.0.0.1:5432/keys?sslmode=disable
 
 integration:
 	@docker compose ps --status running --services | grep -qx postgres || { echo "integration: postgres is not running; run 'make up' first" >&2; exit 1; }
@@ -44,6 +45,7 @@ integration:
 	SEARCH_SOURCE_TEST_DATABASE_URL='$(SEARCH_SOURCE_TEST_DATABASE_URL)' \
 	SEARCH_INDEX_TEST_DATABASE_URL='$(SEARCH_INDEX_TEST_DATABASE_URL)' \
 	ORCHESTRATOR_TEST_DATABASE_URL='$(ORCHESTRATOR_TEST_DATABASE_URL)' \
+	KEYS_TEST_DATABASE_URL='$(KEYS_TEST_DATABASE_URL)' \
 	go test -p 1 -tags=integration ./...
 
 correctness:

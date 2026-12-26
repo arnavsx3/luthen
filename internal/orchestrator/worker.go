@@ -28,6 +28,7 @@ type Config struct {
 	ProfileURL    string
 	OrdersURL     string
 	SearchURL     string
+	KeysURL       string
 	MaxAttempts   int
 	RetryBase     time.Duration
 	RetryMax      time.Duration
@@ -57,8 +58,9 @@ func New(pool *pgxpool.Pool, cfg Config, logger *slog.Logger) (*Orchestrator, er
 	cfg.ProfileURL = strings.TrimRight(strings.TrimSpace(cfg.ProfileURL), "/")
 	cfg.OrdersURL = strings.TrimRight(strings.TrimSpace(cfg.OrdersURL), "/")
 	cfg.SearchURL = strings.TrimRight(strings.TrimSpace(cfg.SearchURL), "/")
-	if cfg.IdentityURL == "" || cfg.ProfileURL == "" || cfg.OrdersURL == "" || cfg.SearchURL == "" {
-		return nil, errors.New("orchestrator: IdentityURL, ProfileURL, OrdersURL, and SearchURL are required")
+	cfg.KeysURL = strings.TrimRight(strings.TrimSpace(cfg.KeysURL), "/")
+	if cfg.IdentityURL == "" || cfg.ProfileURL == "" || cfg.OrdersURL == "" || cfg.SearchURL == "" || cfg.KeysURL == "" {
+		return nil, errors.New("orchestrator: IdentityURL, ProfileURL, OrdersURL, SearchURL, and KeysURL are required")
 	}
 	if cfg.Clock == nil {
 		cfg.Clock = SystemClock{}
@@ -108,6 +110,10 @@ func New(pool *pgxpool.Pool, cfg Config, logger *slog.Logger) (*Orchestrator, er
 		http:    cfg.HTTPClient,
 		baseURL: cfg.SearchURL,
 	}
+	keys := &keysClient{
+		http:    cfg.HTTPClient,
+		baseURL: cfg.KeysURL,
+	}
 
 	plan := []Step{
 		{Name: "tombstone_identity", Position: 1, Run: identity.Tombstone},
@@ -117,6 +123,7 @@ func New(pool *pgxpool.Pool, cfg Config, logger *slog.Logger) (*Orchestrator, er
 		{Name: "delete_profile", Position: 5, Run: profile.Erase},
 		{Name: "anonymize_orders", Position: 6, Run: orders.Anonymize},
 		{Name: "evict_search", Position: 7, Run: search.Evict},
+		{Name: "revoke_keys", Position: 8, Run: keys.Revoke},
 	}
 	sort.Slice(plan, func(i, j int) bool { return plan[i].Position < plan[j].Position })
 	steps := make(map[string]Step, len(plan))

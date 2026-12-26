@@ -41,6 +41,11 @@ type searchClient struct {
 	baseURL string
 }
 
+type keysClient struct {
+	http    *http.Client
+	baseURL string
+}
+
 type tombstoneRequest struct {
 	UserID    pgtype.UUID `json:"user_id"`
 	RequestID pgtype.UUID `json:"request_id"`
@@ -108,6 +113,18 @@ type eraseSearchRequest struct {
 
 type eraseSearchResponse struct {
 	DeletedSourceDocs int64 `json:"deleted_source_docs"`
+}
+
+type revokeKeysRequest struct {
+	RequestID pgtype.UUID `json:"request_id"`
+	Epoch     int64       `json:"epoch"`
+}
+
+type revokeKeysResponse struct {
+	UserID      pgtype.UUID `json:"user_id"`
+	Revoked     bool        `json:"revoked"`
+	LedgerIndex int64       `json:"ledger_index"`
+	LedgerHash  string      `json:"ledger_hash"`
 }
 
 func (c *identityClient) Tombstone(ctx context.Context, req Request) error {
@@ -250,6 +267,27 @@ func (c *searchClient) Evict(ctx context.Context, req Request) error {
 	}
 	if response.DeletedSourceDocs < 0 {
 		return &StepError{Retryable: false, Message: "search: unexpected erase response"}
+	}
+	return nil
+}
+
+func (c *keysClient) Revoke(ctx context.Context, req Request) error {
+	epoch, err := requestTombstoneEpoch(req)
+	if err != nil {
+		return err
+	}
+	var response revokeKeysResponse
+	path := "/internal/v1/users/" + req.UserID.String() + "/revoke"
+	if err := callService(ctx, c.http, "keys", http.MethodPost,
+		c.baseURL+path, revokeKeysRequest{
+			RequestID: req.RequestID,
+			Epoch:     epoch,
+		}, &response); err != nil {
+		return err
+	}
+	if !response.Revoked || response.UserID != req.UserID ||
+		response.LedgerIndex <= 0 || len(response.LedgerHash) != 64 {
+		return &StepError{Retryable: false, Message: "keys: unexpected revoke response"}
 	}
 	return nil
 }

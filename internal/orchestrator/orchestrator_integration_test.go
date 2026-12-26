@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/arnavsx3/luthen/internal/api"
 	"github.com/arnavsx3/luthen/internal/identity"
+	"github.com/arnavsx3/luthen/internal/keys"
 	"github.com/arnavsx3/luthen/internal/orders"
 	"github.com/arnavsx3/luthen/internal/profile"
 	"github.com/arnavsx3/luthen/internal/search"
@@ -57,11 +59,14 @@ type orchestratorTestEnv struct {
 	ordersPool       *pgxpool.Pool
 	searchSourcePool *pgxpool.Pool
 	searchIndexPool  *pgxpool.Pool
+	keysPool         *pgxpool.Pool
 	identityServer   *httptest.Server
 	profileServer    *httptest.Server
 	ordersServer     *httptest.Server
 	searchServer     *httptest.Server
+	keysServer       *httptest.Server
 	searchService    *search.Service
+	keysService      *keys.Service
 	clock            *fakeClock
 }
 
@@ -74,6 +79,7 @@ func newOrchestratorTestEnv(t *testing.T) *orchestratorTestEnv {
 		ordersPool:       testutil.OpenPool(t, "ORDERS_TEST_DATABASE_URL", "orders"),
 		searchSourcePool: testutil.OpenPool(t, "SEARCH_SOURCE_TEST_DATABASE_URL", "search_source"),
 		searchIndexPool:  testutil.OpenPool(t, "SEARCH_INDEX_TEST_DATABASE_URL", "search_index"),
+		keysPool:         testutil.OpenPool(t, "KEYS_TEST_DATABASE_URL", "keys"),
 		clock:            newFakeClock(),
 	}
 	// Remove rows left by earlier integration runs. Real requests use wall-clock
@@ -96,6 +102,7 @@ func newOrchestratorTestEnv(t *testing.T) *orchestratorTestEnv {
 	env.profileServer = newProfileTestServer(t, env.profilePool)
 	env.ordersServer = newOrdersTestServer(t, env.ordersPool)
 	env.searchService, env.searchServer = newSearchTestServer(t, env.searchSourcePool, env.searchIndexPool)
+	env.keysService, env.keysServer = newKeysTestServer(t, env.keysPool)
 	return env
 }
 
@@ -146,6 +153,33 @@ func newSearchTestServer(t *testing.T, sourcePool, indexPool *pgxpool.Pool) (*se
 	return svc, server
 }
 
+func newKeysTestServer(t *testing.T, pool *pgxpool.Pool) (*keys.Service, *httptest.Server) {
+	t.Helper()
+	ledger, err := keys.OpenLedger(filepath.Join(t.TempDir(), "revocations.log"))
+	if err != nil {
+		t.Fatalf("open test ledger: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := ledger.Close(); err != nil {
+			t.Errorf("close test ledger: %v", err)
+		}
+	})
+	svc, err := keys.NewService(pool, ledger, bytes.Repeat([]byte{0x42}, keys.KeySize), testutil.DiscardLogger())
+	if err != nil {
+		t.Fatalf("new keys service: %v", err)
+	}
+	if err := svc.Reconcile(context.Background()); err != nil {
+		t.Fatalf("reconcile test keys: %v", err)
+	}
+	mux := api.NewMux(testutil.DiscardLogger(), "keys",
+		api.DatabaseCheck("keys", pool, "user_keys"),
+	)
+	svc.Register(mux)
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	return svc, server
+}
+
 func (e *orchestratorTestEnv) newOrchestrator(t *testing.T, configure func(*Config)) (*Orchestrator, *httptest.Server) {
 	t.Helper()
 	cfg := Config{
@@ -153,6 +187,7 @@ func (e *orchestratorTestEnv) newOrchestrator(t *testing.T, configure func(*Conf
 		ProfileURL:  e.profileServer.URL,
 		OrdersURL:   e.ordersServer.URL,
 		SearchURL:   e.searchServer.URL,
+		KeysURL:     e.keysServer.URL,
 		Clock:       e.clock,
 	}
 	if configure != nil {
@@ -348,6 +383,26 @@ func drainSearchOutbox(t *testing.T, env *orchestratorTestEnv, ctx context.Conte
 	}
 }
 
+func seedKey(t *testing.T, env *orchestratorTestEnv, userID pgtype.UUID) string {
+	t.Helper()
+	result := mustDoTestJSON(t, env.keysServer.Client(), context.Background(), http.MethodPost,
+		env.keysServer.URL+"/internal/v1/keys/get-or-create", nil,
+		map[string]string{"user_id": userID.String()})
+	if result.Status != http.StatusOK {
+		t.Fatalf("seed key status = %d, want 200; body=%s", result.Status, result.Body)
+	}
+	var created struct {
+		KeyID string `json:"key_id"`
+	}
+	if err := json.Unmarshal(result.Body, &created); err != nil {
+		t.Fatalf("decode created key: %v", err)
+	}
+	if created.KeyID == "" {
+		t.Fatalf("seed key response missing key_id: %s", result.Body)
+	}
+	return created.KeyID
+}
+
 func createTestRequest(t *testing.T, client *http.Client, ctx context.Context, baseURL, key string, userID pgtype.UUID) createResponse {
 	t.Helper()
 	result := mustDoTestJSON(t, client, ctx, http.MethodPost, baseURL+"/v1/deletion-requests",
@@ -379,6 +434,7 @@ func TestOrchestratorRequestLifecycleAndIdempotency(t *testing.T) {
 	seedSession(t, env, userID)
 	seedOrders(t, env, userID)
 	searchDoc1, _ := seedSearch(t, env, userID)
+	keyID := seedKey(t, env, userID)
 
 	created := createTestRequest(t, server.Client(), ctx, server.URL, key, userID)
 
@@ -428,8 +484,8 @@ func TestOrchestratorRequestLifecycleAndIdempotency(t *testing.T) {
 		status.LastError != nil || status.EvidenceAvailable {
 		t.Fatalf("initial status = %+v", status)
 	}
-	if len(status.Steps) != 7 {
-		t.Fatalf("initial steps = %+v, want 7 steps", status.Steps)
+	if len(status.Steps) != 8 {
+		t.Fatalf("initial steps = %+v, want 8 steps", status.Steps)
 	}
 	wantSteps := []struct {
 		name     string
@@ -442,6 +498,7 @@ func TestOrchestratorRequestLifecycleAndIdempotency(t *testing.T) {
 		{"delete_profile", 5},
 		{"anonymize_orders", 6},
 		{"evict_search", 7},
+		{"revoke_keys", 8},
 	}
 	for i, want := range wantSteps {
 		step := status.Steps[i]
@@ -694,15 +751,15 @@ func TestOrchestratorRequestLifecycleAndIdempotency(t *testing.T) {
 	}
 
 	// Step 7: Search evict deletes source documents and enqueues one evict
-	// event, completing the request; the worker then converges the index.
+	// event; revoke_keys remains pending and the worker converges the index.
 	didWork, err = orch.RunOnce(ctx)
 	if err != nil || !didWork {
 		t.Fatalf("RunOnce step 7 = (%t, %v), want (true, nil)", didWork, err)
 	}
 	status = getTestStatus(t, server.Client(), ctx, server.URL, created.RequestID.String())
-	if status.Status != RequestCompleted || status.CompletedAt == nil || status.LastError != nil ||
-		status.EvidenceAvailable || status.TombstoneEpoch == nil || *status.TombstoneEpoch != 1 {
-		t.Fatalf("completed status = %+v", status)
+	if status.Status != RequestRunning || status.CompletedAt != nil || status.LastError != nil ||
+		status.Steps[6].Status != StepDone || status.Steps[7].Status != StepPending {
+		t.Fatalf("status after step 7 = %+v", status)
 	}
 	if err := env.searchSourcePool.QueryRow(ctx, `
 		SELECT count(*) FROM documents WHERE user_id = $1
@@ -768,6 +825,59 @@ func TestOrchestratorRequestLifecycleAndIdempotency(t *testing.T) {
 		searchAttestationBody.IndexLagMS != 0 ||
 		searchAttestationBody.CheckedAt == "" {
 		t.Fatalf("search attestation = %+v, want all zero with checked_at", searchAttestationBody)
+	}
+
+	// The live key still works until step 8 revokes it.
+	beforeRevoke := mustDoTestJSON(t, env.keysServer.Client(), ctx, http.MethodPost,
+		env.keysServer.URL+"/internal/v1/keys/unwrap", nil,
+		map[string]string{"user_id": userID.String(), "key_id": keyID})
+	if beforeRevoke.Status != http.StatusOK {
+		t.Fatalf("unwrap before revoke status = %d, want 200; body=%s", beforeRevoke.Status, beforeRevoke.Body)
+	}
+
+	// Step 8: Keys revocation records the ledger entry and deletes live rows.
+	didWork, err = orch.RunOnce(ctx)
+	if err != nil || !didWork {
+		t.Fatalf("RunOnce step 8 = (%t, %v), want (true, nil)", didWork, err)
+	}
+	status = getTestStatus(t, server.Client(), ctx, server.URL, created.RequestID.String())
+	if status.Status != RequestCompleted || status.CompletedAt == nil || status.LastError != nil ||
+		status.EvidenceAvailable || status.TombstoneEpoch == nil || *status.TombstoneEpoch != 1 {
+		t.Fatalf("completed status = %+v", status)
+	}
+	afterRevoke := mustDoTestJSON(t, env.keysServer.Client(), ctx, http.MethodPost,
+		env.keysServer.URL+"/internal/v1/keys/unwrap", nil,
+		map[string]string{"user_id": userID.String(), "key_id": keyID})
+	if afterRevoke.Status != http.StatusForbidden {
+		t.Fatalf("unwrap after revoke status = %d, want 403; body=%s", afterRevoke.Status, afterRevoke.Body)
+	}
+	if code, _ := decodeErrorPayload(t, afterRevoke.Body); code != "user_revoked" {
+		t.Fatalf("unwrap after revoke code = %q, want user_revoked", code)
+	}
+	revocation := mustDoTestJSON(t, env.keysServer.Client(), ctx, http.MethodGet,
+		env.keysServer.URL+"/internal/v1/users/"+userID.String()+"/revocation", nil, nil)
+	if revocation.Status != http.StatusOK {
+		t.Fatalf("revocation status = %d, want 200; body=%s", revocation.Status, revocation.Body)
+	}
+	var revocationBody struct {
+		Revoked     bool   `json:"revoked"`
+		LedgerIndex int64  `json:"ledger_index"`
+		LedgerHash  string `json:"ledger_hash"`
+	}
+	if err := json.Unmarshal(revocation.Body, &revocationBody); err != nil {
+		t.Fatalf("decode revocation: %v", err)
+	}
+	if !revocationBody.Revoked || revocationBody.LedgerIndex != 1 || len(revocationBody.LedgerHash) != 64 {
+		t.Fatalf("revocation = %+v, want revoked with ledger record", revocationBody)
+	}
+	var liveKeys int64
+	if err := env.keysPool.QueryRow(ctx, `
+		SELECT count(*) FROM user_keys WHERE user_id = $1
+	`, userID).Scan(&liveKeys); err != nil {
+		t.Fatalf("count live keys after revoke: %v", err)
+	}
+	if liveKeys != 0 {
+		t.Fatalf("live keys after revoke = %d, want 0", liveKeys)
 	}
 
 	for i, step := range status.Steps {
