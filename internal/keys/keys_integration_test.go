@@ -334,3 +334,82 @@ func TestKeysHTTPLifecycleIntegration(t *testing.T) {
 		t.Fatalf("invalid revocation = %d/%s, want 400 invalid_request", status, body)
 	}
 }
+
+func TestKeysLedgerFirstCrashRecoveryIntegration(t *testing.T) {
+	pool := testutil.OpenPool(t, "KEYS_TEST_DATABASE_URL", "keys")
+	path := filepath.Join(t.TempDir(), "revocations.log")
+	svc, ledger := openIntegrationService(t, pool, path)
+	ctx := context.Background()
+
+	userID := mustTestUUID(t)
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM user_keys WHERE user_id = $1`, userID)
+	})
+	material, err := svc.GetOrCreateDEK(ctx, userID)
+	if err != nil {
+		t.Fatalf("GetOrCreateDEK: %v", err)
+	}
+	var wrapped []byte
+	if err := pool.QueryRow(ctx, `
+		SELECT wrapped_dek FROM user_keys WHERE user_id = $1 AND key_id = $2
+	`, userID, material.KeyID).Scan(&wrapped); err != nil {
+		t.Fatalf("read wrapped DEK: %v", err)
+	}
+	requestID := mustTestUUID(t)
+
+	// Crash window after the durable ledger append but before DB cleanup: the
+	// injected DB failure leaves the row present while the service already
+	// fails closed.
+	svc.hooks.beforeKeyDelete = func(context.Context, pgtype.UUID) error {
+		return errors.New("injected key DB failure after ledger fsync")
+	}
+	if _, err := svc.Revoke(ctx, userID, requestID, 1); err == nil {
+		t.Fatal("Revoke succeeded despite injected DB failure")
+	}
+	if lines := ledgerLineCount(t, path); lines != 1 {
+		t.Fatalf("ledger lines after failed DB cleanup = %d, want 1", lines)
+	}
+	if countUserKeys(t, pool, userID) != 1 {
+		t.Fatal("test setup lost the key row that should expose the crash window")
+	}
+	revocation, ok, err := svc.Revocation(ctx, userID)
+	if err != nil || !ok || revocation.LedgerIndex != 1 {
+		t.Fatalf("in-memory revocation after crash window = (%+v, %t, %v)", revocation, ok, err)
+	}
+	_, err = svc.Unwrap(ctx, userID, material.KeyID)
+	requireSentinel(t, "Unwrap in crash window", err, ErrUserRevoked)
+	_, err = svc.GetOrCreateDEK(ctx, userID)
+	requireSentinel(t, "GetOrCreateDEK in crash window", err, ErrUserRevoked)
+	_, err = svc.UnwrapWrapped(ctx, userID, material.KeyID, wrapped)
+	requireSentinel(t, "UnwrapWrapped in crash window", err, ErrUserRevoked)
+
+	// Restart: startup reconciliation removes the leftover live row; access
+	// remains denied and replaying revocation does not append a new record.
+	if err := ledger.Close(); err != nil {
+		t.Fatalf("close ledger for restart: %v", err)
+	}
+	restarted, _ := openIntegrationService(t, pool, path)
+	if err := restarted.Reconcile(ctx); err != nil {
+		t.Fatalf("reconcile restarted service: %v", err)
+	}
+	if countUserKeys(t, pool, userID) != 0 {
+		t.Fatal("startup reconciliation did not delete the revoked user's live row")
+	}
+	replay, err := restarted.Revoke(ctx, userID, mustTestUUID(t), 5)
+	if err != nil {
+		t.Fatalf("replay Revoke after restart: %v", err)
+	}
+	if replay.LedgerIndex != revocation.LedgerIndex || replay.LedgerHash != revocation.LedgerHash ||
+		!replay.RevokedAt.Equal(revocation.RevokedAt) {
+		t.Fatalf("replayed revocation = %+v, want %+v", replay, revocation)
+	}
+	if lines := ledgerLineCount(t, path); lines != 1 {
+		t.Fatalf("ledger lines after replay = %d, want 1", lines)
+	}
+	_, err = restarted.Unwrap(ctx, userID, material.KeyID)
+	requireSentinel(t, "Unwrap after restart", err, ErrUserRevoked)
+	_, err = restarted.GetOrCreateDEK(ctx, userID)
+	requireSentinel(t, "GetOrCreateDEK after restart", err, ErrUserRevoked)
+	_, err = restarted.UnwrapWrapped(ctx, userID, material.KeyID, wrapped)
+	requireSentinel(t, "UnwrapWrapped after restart", err, ErrUserRevoked)
+}
