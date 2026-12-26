@@ -39,8 +39,9 @@ type KeyMaterial struct {
 
 // hooks holds test-only callbacks. Production wiring leaves them nil.
 type hooks struct {
-	afterLedgerAppend func(ctx context.Context, userID pgtype.UUID)
-	beforeKeyDelete   func(ctx context.Context, userID pgtype.UUID) error
+	beforeLedgerAppend func(ctx context.Context, userID pgtype.UUID)
+	afterLedgerAppend  func(ctx context.Context, userID pgtype.UUID)
+	beforeKeyDelete    func(ctx context.Context, userID pgtype.UUID) error
 }
 
 // Option customizes a Service at construction time.
@@ -234,6 +235,33 @@ func (s *Service) Unwrap(ctx context.Context, userID, keyID pgtype.UUID) ([]byte
 	if err != nil {
 		return nil, fmt.Errorf("lookup wrapped key: %w", err)
 	}
+	return s.unwrapLocked(userID, keyID, wrapped)
+}
+
+// UnwrapWrapped unwraps caller-supplied wrapped DEK bytes for a user/key pair.
+// Restore and library paths that persisted a wrapped DEK elsewhere must use
+// this method so the ledger check happens before any decryption; revoked users
+// fail with ErrUserRevoked.
+func (s *Service) UnwrapWrapped(ctx context.Context, userID, keyID pgtype.UUID, wrapped []byte) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !userID.Valid {
+		return nil, ErrInvalidUserID
+	}
+	if !keyID.Valid {
+		return nil, ErrInvalidKeyID
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := s.ensureNotRevoked(userID); err != nil {
+		return nil, err
+	}
+	return s.unwrapLocked(userID, keyID, wrapped)
+}
+
+func (s *Service) unwrapLocked(userID, keyID pgtype.UUID, wrapped []byte) ([]byte, error) {
 	dek, err := UnwrapDEK(s.kek, wrapped, userID, keyID)
 	if err != nil {
 		return nil, fmt.Errorf("unwrap DEK: %w", err)
@@ -275,6 +303,9 @@ func (s *Service) Revoke(ctx context.Context, userID, requestID pgtype.UUID, epo
 	keyIDs, err := s.liveKeyIDs(ctx, userID)
 	if err != nil {
 		return Revocation{}, err
+	}
+	if s.hooks.beforeLedgerAppend != nil {
+		s.hooks.beforeLedgerAppend(ctx, userID)
 	}
 	revocation, err := s.ledger.AppendRevoke(userID, requestID, keyIDs, epoch, s.now().UTC())
 	if err != nil {
