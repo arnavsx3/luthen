@@ -78,6 +78,7 @@ services:
       PROFILE_URL: http://profile:8082
       ORDERS_URL: http://orders:8083
       SEARCH_URL: http://search:8084
+      KEYS_URL: http://keys:8085
       ORCH_MAX_ATTEMPTS: ${ORCH_MAX_ATTEMPTS:-5}
       ORCH_RETRY_BASE: ${ORCH_RETRY_BASE:-200ms}
       ORCH_RETRY_MAX: ${ORCH_RETRY_MAX:-5s}
@@ -153,7 +154,9 @@ services:
       PORT: "8085"
       DATABASE_URL: postgres://keys_app:${KEYS_APP_PASSWORD:-luthen_keys_dev}@postgres:5432/keys?sslmode=disable
       LEDGER_PATH: /var/lib/luthen/ledger/revocations.log
-      LUTHEN_KEK_B64: ${LUTHEN_KEK_B64:-}
+      # Local Compose demo KEK (base64, 32 bytes). Run `make secrets` to put a
+      # generated local value in .env; never use this demo default elsewhere.
+      LUTHEN_KEK_B64: ${LUTHEN_KEK_B64:-bHV0aGVuLWxvY2FsLWRldi1rZWstMzItYnl0ZXMhISE=}
     ports:
       - "127.0.0.1:8085:8085"
     volumes:
