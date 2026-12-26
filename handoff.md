@@ -3,8 +3,8 @@
 **Last updated:** 2026-12-26
 **Repository:** https://github.com/arnavsx3/luthen
 **Branch:** `main`
-**Current milestone:** **M4 complete** — Search source, metadata-only outbox, derived index with its own fence, worker, attestation, and orchestrator steps 4, 7 verified; **M5 is next**
-**Remote:** `origin` is linked; M0–M4 commits are pushed to `main`.
+**Current milestone:** **M5 complete** — Keys service, ledger-first scoped key revocation, orchestrator step 8 (`revoke_keys`), encrypted backup/restore helper and CLI, local `BlobStore`, key-DB backup/restore scripts, and local secret generation verified; **M6 is next**
+**Remote:** `origin` is linked; M0–M5 commits are pushed to `main`.
 
 This file is the first thing to read after `AGENTS.md`. It records what actually exists,
 what was decided, and exactly what the next session should do. Keep it short enough to read
@@ -131,7 +131,7 @@ the orchestrator ran five real steps (M4 later added the two Search steps):
   `409 fenced`. `scripts/acceptance-m2.sh` expectations were updated to the five-step plan.
 
 **M4 is complete.** Search evicts across its source database and derived index, and the
-orchestrator runs seven real steps:
+orchestrator ran seven real steps at that milestone (M5 adds step 8):
 
 - `internal/search`: explicit `READ COMMITTED` source transactions use
   `fence.AcquireForWrite` first for document writes; writes upsert a monotonic version and
@@ -174,7 +174,62 @@ orchestrator runs seven real steps:
   cannot resurrect a document, then confirms final convergence. `scripts/acceptance-m2.sh`
   and `scripts/acceptance-m3.sh` were updated to the seven-step plan and remain green.
 
-The next session starts at M5 (see §6). Do not start M5 until reading ADR-006 and the M5
+**M5 is complete.** Keys provides ledger-first scoped key revocation, and the orchestrator
+now runs eight real steps:
+
+- `internal/keys`: AES-256-GCM wraps 32-byte DEKs under a 32-byte KEK with
+  `user_id:key_id` AAD; `ParseKEK` validates base64; plaintext DEKs are returned to callers
+  only, never cached or logged. The ledger stores `<sha256> <compact-json>\n` hash-chained
+  records with field order `index`, `prev_hash`, `type=revoke_user`, `user_id`, `key_ids`,
+  `revocation_epoch`, `request_id`, `revoked_at`. Startup verifies every line; an invalid or
+  incomplete final record/fragment is truncated and fsynced, while earlier corruption fails
+  closed without mutating the file. `Reconcile` deletes `user_keys` rows for ledger-revoked
+  users. One service mutex serializes get-or-create, unwrap, revoke, reconcile, and ledger
+  checks. Revocation appends+fsyncs the ledger before deleting live rows; replays return
+  the original record and ensure DB cleanup. Unwrap, `UnwrapWrapped`, and get-or-create
+  check the ledger first and return `ErrUserRevoked` (`403 user_revoked`) for revoked
+  users. HTTP routes: `POST /internal/v1/keys/get-or-create`,
+  `POST /internal/v1/keys/unwrap`, `POST /internal/v1/users/{user_id}/revoke`, and
+  `GET /internal/v1/users/{user_id}/revocation`.
+- `cmd/keys`: requires `DATABASE_URL` and `LUTHEN_KEK_B64`, reads `LEDGER_PATH`, runs startup
+  reconciliation, and checks DB + ledger readiness. Compose provides a documented local-dev
+  default KEK for clean checkout; `make secrets`/`scripts/generate-secrets.sh` writes a
+  random KEK to gitignored `.env` (mode 600).
+- `internal/blobstore`: `BlobStore` interface (`Put`/`Get`), local implementation validating
+  canonical UUID IDs, atomic temp-file writes + rename, directory fsync, mode `0600`, blobs
+  at `/var/lib/luthen/blobs/<uuid>.bin`.
+- `internal/backup` + `cmd/luthen`: `backup create --user <uuid> --in <file>` obtains a DEK
+  from keys, encrypts with AES-256-GCM as `nonce||ciphertext`, stores under a fresh opaque
+  UUID blob ID, prints `{blob_id,key_id}`. `backup restore --user --blob-id --key-id
+  [--out]` calls keys unwrap before reading/decrypting the blob, so revoked users fail
+  without plaintext output and without touching the blob.
+- `scripts/backup-keydb.sh` and `scripts/restore-keydb.sh`: demo/test key-DB-only backup and
+  restore helpers. Backup uses `pg_dump --no-owner --no-privileges` and checks the dump for
+  `public.user_keys`. Restore stops keys, drops/recreates `public` owned by `keys_app`,
+  applies the dump as `keys_app`, and restarts keys so startup reconciliation runs. The
+  separate ledger volume is never touched.
+- Orchestrator step 8 (`revoke_keys`) calls keys revoke and validates `revoked=true`,
+  matching `user_id`, `ledger_index > 0`, and a 64-char `ledger_hash`. Plans contain eight
+  steps at positions 1–8. `cmd/orchestrator` requires `KEYS_URL`; Compose sets
+  `http://keys:8085`. `make integration` passes `KEYS_TEST_DATABASE_URL`.
+- Tests: keys unit tests for crypto/ledger/handlers plus real-Postgres integration tests for
+  the HTTP lifecycle, ledger-first append before DB delete with injected post-ledger failure,
+  idempotent replay (no extra ledger line), mutex serialization of get-or-create against
+  revoke, key-DB restore keeping revocation denied and startup reconciliation clearing
+  resurrected rows, torn-EOF truncation recovery, and fatal earlier corruption. Blobstore
+  and backup unit tests cover opaque IDs/atomic writes and encrypt/decrypt/restore-denied
+  behavior. Orchestrator integration/recovery tests run all eight steps, seed a live key,
+  assert unwrap works before revocation and returns `403 user_revoked` after step 8, the
+  live key row is deleted, and recovery resumes through step 8. M2–M4 acceptance scripts
+  were updated to eight-step expectations.
+- `scripts/acceptance-m5.sh`: exercises key mint + encrypted backup create/restore, a
+  pre-revocation key-DB dump, a full deletion through Compose (8 steps), denied unwrap /
+  get-or-create / restore after revocation with no plaintext file or stdout, durable
+  revocation record + idempotent replay that leaves ledger bytes unchanged, key-DB restore
+  with untouched ledger + reconciliation cleanup still denying access, and torn-EOF
+  recovery truncating the appended fragment while revocation remains intact.
+
+The next session starts at M6 (see §6). Do not start M6 until reading ADR-007 and the M6
 sections of `docs/implementation.md`.
 
 ## 2. Project in one paragraph
@@ -254,68 +309,85 @@ These are accepted in the ADRs. The user has explicitly closed the scope-debate 
 | M2 | Orchestrator state machine, idempotency, retries, step leases | **Done** | Duplicate request same ID; restart resumes without duplicate effects |
 | M3 | Orders anonymize + retain | **Done** | 0 residual PII; financial totals/count unchanged; retry is a no-op |
 | M4 | Search source + outbox + worker + derived index | **Done** | Index converges to 0; delayed stale upsert cannot resurrect a doc |
-| M5 | Keys + ledger + encrypted backup/restore | **Next** | Unwrap fails after revocation and after key-DB restore |
-| M6 | Verifier + signed evidence + offline verify CLI | Pending | Report verifies; tampering fails; scope/limitations present |
+| M5 | Keys + ledger + encrypted backup/restore | **Done** | Unwrap fails after revocation and after key-DB restore |
+| M6 | Verifier + signed evidence + offline verify CLI | **Next** | Report verifies; tampering fails; scope/limitations present |
 | M7 | Demo, README polish, randomized correctness harness, resume bullets | Pending | One-command seed → delete → evidence → restore → decrypt fails |
 
 The full milestone details, APIs, schemas, and repository layout are in
 `docs/implementation.md`. Do not duplicate them here; update this table as work lands.
 
-## 6. M4 complete and exact next step: M5
+## 6. M5 complete and exact next step: M6
 
-### M4 delivered (verified)
+### M5 delivered (verified)
 
-- `internal/search`: explicit `READ COMMITTED` source store with fence-first document
-  writes, monotonic versions, metadata-only upsert outbox rows, monotonic source fence
-  install, fence-locked erase with idempotent single-evict enqueue, derived index
-  upsert/evict handlers, worker claiming with `FOR UPDATE SKIP LOCKED` and
-  mark-processed-only-after-index-commit, optional substring search, and attestation
-  counts/lag.
-- `cmd/search`: document PUT, search query, fence, erase, and attestation HTTP endpoints,
-  both database readiness checks, configurable worker enablement/poll interval, and
-  graceful shutdown.
-- Orchestrator steps 4 (`fence_search`) and 7 (`evict_search`) call real Search HTTP
-  endpoints; plans have seven steps at positions 1–7. `cmd/orchestrator` requires
-  `SEARCH_URL`, Compose supplies `http://search:8084`, and `make integration` passes
-  `SEARCH_SOURCE_TEST_DATABASE_URL`/`SEARCH_INDEX_TEST_DATABASE_URL`.
-- Tests: real-Postgres Search and orchestrator integration tests cover deterministic
-  source and derived fence ordering, paused stale upsert dropped after eviction, delayed
-  stale upsert cannot resurrect, version guard, redelivery idempotency, metadata-only
-  outbox rows, post-fence 409s/erase retries/attestation, and the seven-step lifecycle.
-- `scripts/acceptance-m4.sh` verifies full convergence, metadata-only outbox, post-fence
-  409, erase retry no-op, and delayed stale-upsert rejection through Compose.
-  `scripts/acceptance-m2.sh` and `scripts/acceptance-m3.sh` remain green with updated
-  seven-step expectations.
+- `internal/keys`: AES-256-GCM KEK wrap/unwrap with `user_id:key_id` AAD, checksummed
+  hash-chained ledger (`<sha256> <compact-json>\n`, genesis prev_hash 64 zeros, fixed
+  field order), startup verification, invalid/incomplete final record or fragment
+  truncation + fsync, fatal earlier corruption without mutation, startup reconciliation
+  deleting `user_keys` rows for ledger-revoked users, one mutex serializing all key
+  operations, ledger-first revoke append+fsync before DB delete, idempotent replay, and
+  ledger-first checks on get-or-create/unwrap/`UnwrapWrapped`.
+- `cmd/keys`: requires `DATABASE_URL` and `LUTHEN_KEK_B64`, reads `LEDGER_PATH`, reconciles
+  at startup, exposes `/healthz`, `/readyz` (DB + ledger validation), and the four key
+  endpoints. Compose supplies the documented local-dev default KEK; `make secrets` runs
+  `scripts/generate-secrets.sh` to write a random KEK into gitignored `.env` (mode 600).
+- `internal/blobstore` + `internal/backup` + `cmd/luthen`: local `BlobStore` with canonical
+  UUID validation, atomic temp+rename writes, directory fsync, and `0600`; AES-256-GCM
+  backup helper storing `nonce||ciphertext` under opaque UUID blob IDs; CLI `backup create`
+  and `backup restore` returning `{blob_id,key_id}` and restoring through keys unwrap so
+  revoked users fail before the blob is read and write no plaintext.
+- `scripts/backup-keydb.sh` and `scripts/restore-keydb.sh`: key-DB-only backup/restore demo
+  helpers (dump validation, stop keys, recreate `public` owned by `keys_app`, apply as
+  `keys_app`, restart keys for reconciliation); the ledger volume is untouched.
+- Orchestrator step 8 (`revoke_keys`) calls keys revoke and validates response fields;
+  plans contain eight steps at positions 1–8; `cmd/orchestrator` requires `KEYS_URL`
+  (Compose `http://keys:8085`); `make integration` passes `KEYS_TEST_DATABASE_URL`.
+- Tests: keys unit tests plus real-Postgres integration tests for HTTP lifecycle, ledger-
+  first crash window with injected post-ledger DB failure, idempotent revoke replay,
+  get-or-create/revoke mutex serialization, key-DB restore still denying and reconciliation
+  clearing resurrected rows, torn EOF recovery, and fatal earlier corruption. Blobstore and
+  backup unit tests cover opaque IDs/atomic writes and encryption/decryption/denied restore.
+  Orchestrator integration/recovery tests exercise all eight steps, seed a live key,
+  verify unwrap before revocation and `403 user_revoked` after step 8, assert live rows are
+  deleted, and resume recovery through step 8. M2–M4 acceptance scripts now expect eight
+  steps.
+- `scripts/acceptance-m5.sh` verifies encrypted backup create/restore, pre-revocation key-DB
+  dump, eight-step deletion, denied unwrap/get-or-create/restore after revocation with no
+  plaintext output, durable/idempotent revocation record (ledger bytes unchanged on replay),
+  key-DB restore leaving the ledger untouched and still denying after reconciliation, and
+  torn-EOF truncation recovery preserving revocation.
 
-M4 clean-volume acceptance command (wipes local Compose volumes):
+M5 clean-volume acceptance command (wipes local Compose volumes):
 
 ```bash
-docker compose down -v && make up && make health && make test && make integration && ./scripts/acceptance-m4.sh && test -z "$(gofmt -l .)" && go vet ./...
+docker compose down -v && make up && make health && make test && make integration && ./scripts/acceptance-m5.sh && test -z "$(gofmt -l .)" && go vet ./...
 ```
 
 Verified 2026-12-26; step-by-step:
 
 ```text
-make up                      # rebuild image, fresh Postgres, migrate, start 7 services
+make up                      # rebuild image, fresh Postgres/ledger/blobs volumes, start 7 services
 make health                  # every /healthz and /readyz green
 make test                    # unit tests pass
-make integration             # real-Postgres identity/profile/orders/search/orchestrator tests pass
-./scripts/acceptance-m4.sh   # Search convergence, outbox privacy, and stale-upsert rejection pass
+make integration             # real-Postgres identity/profile/orders/search/keys/orchestrator tests
+./scripts/acceptance-m5.sh   # revocation, backup/restore, key-DB restore, torn-EOF pass
 gofmt -l .                   # clean
 go vet ./...                 # clean
 ```
 
-`./scripts/acceptance-m2.sh` and `./scripts/acceptance-m3.sh` were also verified against
-the same seven-step stack.
+`./scripts/acceptance-m2.sh`, `./scripts/acceptance-m3.sh`, and `./scripts/acceptance-m4.sh`
+were also updated to the eight-step expectations and remain green.
 
-### Exact next step: M5
+### Exact next step: M6
 
-Read ADR-006, `docs/implementation.md` §4.7 (keys schema), §5.5 (Keys endpoints), §6
-(step 8 `revoke_keys`), §7.3 (key ledger and crypto), §7.5 (backup helper), §7.6 (key DB
-restore test), §8.2, and §9 (M5). Implement M5 only: keys service, ledger-first scoped key
-revocation, local `BlobStore` and backup helper/CLI commands, key-DB backup/restore scripts
-and local secret generation, orchestrator step 8, and the keys/restore integration tests.
-Do not start M6 before M5 acceptance passes.
+Read ADR-007, `docs/implementation.md` §5.6 (Verifier endpoints), §5.7 (orchestrator
+evidence endpoint), §5.8 (CLI `report`/`verify`), §6 (step 9 `verify_and_sign`), §7.4
+(evidence assembly), §8.2, and §9 (M6). Implement M6 only: verifier service, manifest
+load/hash, attestation polling and validation, HMAC subject reference, payload building,
+Ed25519 signing, evidence storage/endpoint, orchestrator step 9 and evidence page, CLI
+report/verify, local signing-key generation/trusted key file, and deterministic tests for
+tamper failure, manifest mismatch, missing service, exact-bytes signing, and PII-free
+reports. Do not start M7 before M6 acceptance passes.
 
 ## 7. Things that will bite if forgotten
 
@@ -326,6 +398,12 @@ Do not start M6 before M5 acceptance passes.
   checks have a TOCTOU window.
 - **Outbox contents:** document IDs/metadata only. Never copy profile/order PII into events.
 - **Ledger first:** fsync the ledger before touching the key DB. Never invert this.
+- **Key checks:** both `Unwrap` and `GetOrCreateDEK` (and `UnwrapWrapped`) check the ledger
+  before touching/decrypting; backups call keys unwrap before reading blobs. Never cache a
+  plaintext DEK or treat key-DB state as revocation truth.
+- **Keys test DB:** `make integration` passes `KEYS_TEST_DATABASE_URL`; keys integration
+  tests must use unique user UUIDs and clean up their rows because the ledger is global and
+  append-only (recording a revocation in a shared temp ledger is scoped to the test).
 - **Evidence bytes:** sign the exact payload bytes. Do not unmarshal/re-marshal before
   verifying, and do not put raw user IDs/PII in the payload.
 - **Test determinism:** use barriers/hooks, not sleeps. Real Postgres for lock behaviour.
@@ -338,12 +416,12 @@ Do not start M6 before M5 acceptance passes.
 
 ## 8. How the next session should begin
 
-1. `git pull` and `git log --oneline` — confirm M4 commit(s) are present.
+1. `git pull` and `git log --oneline` — confirm M5 commit(s) are present.
 2. Read `AGENTS.md`, this file, `docs/architecture.md`, `docs/implementation.md`, and
-   ADR-006 (plus ADR-003 and ADR-007 for existing orchestrator/evidence constraints).
+   ADR-007 (plus ADR-003 and ADR-006 for orchestrator/ledger constraints).
 3. Confirm the working tree is clean and Docker is available.
-4. Run the M4 clean-volume acceptance command in §6 if baseline verification is needed.
-5. Start the M5 slice exactly as described in §6. Do not start M6 early.
+4. Run the M5 clean-volume acceptance command in §6 if baseline verification is needed.
+5. Start the M6 slice exactly as described in §6. Do not start M7 early.
 
 If the user asks a conceptual question, answer it and connect it to the relevant ADR. If
 they ask for a new feature, put it in `docs/future-work.md` unless they explicitly change
