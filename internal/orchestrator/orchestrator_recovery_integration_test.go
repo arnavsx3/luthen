@@ -140,10 +140,17 @@ func TestOrchestratorRetryBackoffWithControlledClock(t *testing.T) {
 		status.Steps[0].LastError != nil || status.TombstoneEpoch == nil || *status.TombstoneEpoch != 1 {
 		t.Fatalf("status after retry success = %+v", status)
 	}
-	for i := 0; i < 7; i++ {
+	for i := 0; i < 6; i++ {
 		didWork, err = orch.RunOnce(ctx)
 		if err != nil || !didWork {
 			t.Fatalf("remaining step %d = (%t, %v), want (true, nil)", i, didWork, err)
+		}
+	}
+	drainSearchOutbox(t, env, ctx)
+	for i := 0; i < 2; i++ {
+		didWork, err = orch.RunOnce(ctx)
+		if err != nil || !didWork {
+			t.Fatalf("final step %d = (%t, %v), want (true, nil)", i, didWork, err)
 		}
 	}
 	status = getTestStatus(t, server.Client(), ctx, server.URL, created.RequestID.String())
@@ -350,10 +357,17 @@ func TestOrchestratorLeaseExpiryResumesWithoutDuplicateEffects(t *testing.T) {
 	if tombstones != 1 {
 		t.Fatalf("tombstones after retry = %d, want 1 (idempotent tombstone)", tombstones)
 	}
-	for i := 0; i < 7; i++ {
+	for i := 0; i < 6; i++ {
 		didWork, err = orchB.RunOnce(ctx)
 		if err != nil || !didWork {
 			t.Fatalf("second worker remaining step %d = (%t, %v), want (true, nil)", i, didWork, err)
+		}
+	}
+	drainSearchOutbox(t, env, ctx)
+	for i := 0; i < 2; i++ {
+		didWork, err = orchB.RunOnce(ctx)
+		if err != nil || !didWork {
+			t.Fatalf("second worker final step %d = (%t, %v), want (true, nil)", i, didWork, err)
 		}
 	}
 
@@ -362,8 +376,8 @@ func TestOrchestratorLeaseExpiryResumesWithoutDuplicateEffects(t *testing.T) {
 		*completed.TombstoneEpoch != 1 || completed.CompletedAt == nil {
 		t.Fatalf("completed status = %+v", completed)
 	}
-	if len(completed.Steps) != 8 {
-		t.Fatalf("completed steps = %+v, want 8 steps", completed.Steps)
+	if len(completed.Steps) != 9 {
+		t.Fatalf("completed steps = %+v, want 9 steps", completed.Steps)
 	}
 	for i, step := range completed.Steps {
 		wantAttempts := 1
@@ -407,7 +421,7 @@ func TestOrchestratorLeaseExpiryResumesWithoutDuplicateEffects(t *testing.T) {
 	}
 
 	after := getTestStatus(t, serverA.Client(), ctx, serverA.URL, created.RequestID.String())
-	if after.Status != RequestCompleted || after.CompletedAt == nil || len(after.Steps) != 8 {
+	if after.Status != RequestCompleted || after.CompletedAt == nil || len(after.Steps) != 9 {
 		t.Fatalf("status after stale worker released = %+v", after)
 	}
 	for i, step := range after.Steps {

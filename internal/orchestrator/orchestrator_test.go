@@ -1,6 +1,7 @@
 package orchestrator
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/arnavsx3/luthen/internal/evidence"
 )
 
 func TestRetryDelayBacksOffAndCaps(t *testing.T) {
@@ -223,20 +226,23 @@ func TestKeysClientRevoke(t *testing.T) {
 
 func TestNewConfigValidationAndDefaults(t *testing.T) {
 	pool := &pgxpool.Pool{}
-	if _, err := New(nil, Config{IdentityURL: "http://i", ProfileURL: "http://p", OrdersURL: "http://o", SearchURL: "http://s", KeysURL: "http://k"}, nil); err == nil {
+	if _, err := New(nil, Config{IdentityURL: "http://i", ProfileURL: "http://p", OrdersURL: "http://o", SearchURL: "http://s", KeysURL: "http://k", VerifierURL: "http://v"}, nil); err == nil {
 		t.Fatal("New with nil pool returned nil error")
 	}
-	if _, err := New(pool, Config{IdentityURL: "http://i", OrdersURL: "http://o", SearchURL: "http://s", KeysURL: "http://k"}, nil); err == nil {
+	if _, err := New(pool, Config{IdentityURL: "http://i", OrdersURL: "http://o", SearchURL: "http://s", KeysURL: "http://k", VerifierURL: "http://v"}, nil); err == nil {
 		t.Fatal("New without ProfileURL returned nil error")
 	}
-	if _, err := New(pool, Config{IdentityURL: "http://i", ProfileURL: "http://p", SearchURL: "http://s", KeysURL: "http://k"}, nil); err == nil {
+	if _, err := New(pool, Config{IdentityURL: "http://i", ProfileURL: "http://p", SearchURL: "http://s", KeysURL: "http://k", VerifierURL: "http://v"}, nil); err == nil {
 		t.Fatal("New without OrdersURL returned nil error")
 	}
-	if _, err := New(pool, Config{IdentityURL: "http://i", ProfileURL: "http://p", OrdersURL: "http://o", KeysURL: "http://k"}, nil); err == nil {
+	if _, err := New(pool, Config{IdentityURL: "http://i", ProfileURL: "http://p", OrdersURL: "http://o", KeysURL: "http://k", VerifierURL: "http://v"}, nil); err == nil {
 		t.Fatal("New without SearchURL returned nil error")
 	}
-	if _, err := New(pool, Config{IdentityURL: "http://i", ProfileURL: "http://p", OrdersURL: "http://o", SearchURL: "http://s"}, nil); err == nil {
+	if _, err := New(pool, Config{IdentityURL: "http://i", ProfileURL: "http://p", OrdersURL: "http://o", SearchURL: "http://s", VerifierURL: "http://v"}, nil); err == nil {
 		t.Fatal("New without KeysURL returned nil error")
+	}
+	if _, err := New(pool, Config{IdentityURL: "http://i", ProfileURL: "http://p", OrdersURL: "http://o", SearchURL: "http://s", KeysURL: "http://k"}, nil); err == nil {
+		t.Fatal("New without VerifierURL returned nil error")
 	}
 	if _, err := New(pool, Config{
 		IdentityURL: "http://i",
@@ -244,6 +250,7 @@ func TestNewConfigValidationAndDefaults(t *testing.T) {
 		OrdersURL:   "http://o",
 		SearchURL:   "http://s",
 		KeysURL:     "http://k",
+		VerifierURL: "http://v",
 		RetryBase:   time.Second,
 		RetryMax:    100 * time.Millisecond,
 	}, nil); err == nil {
@@ -256,6 +263,7 @@ func TestNewConfigValidationAndDefaults(t *testing.T) {
 		OrdersURL:   "http://o/",
 		SearchURL:   "http://s/",
 		KeysURL:     "http://k/",
+		VerifierURL: "http://v/",
 	}, nil)
 	if err != nil {
 		t.Fatalf("New with defaults: %v", err)
@@ -269,11 +277,12 @@ func TestNewConfigValidationAndDefaults(t *testing.T) {
 		t.Fatalf("default config not applied: %+v", cfg)
 	}
 	if cfg.IdentityURL != "http://i" || cfg.ProfileURL != "http://p" ||
-		cfg.OrdersURL != "http://o" || cfg.SearchURL != "http://s" || cfg.KeysURL != "http://k" {
+		cfg.OrdersURL != "http://o" || cfg.SearchURL != "http://s" || cfg.KeysURL != "http://k" ||
+		cfg.VerifierURL != "http://v" {
 		t.Fatalf("URLs not trimmed: %+v", cfg)
 	}
-	if got := len(orch.worker.plan); got != 8 {
-		t.Fatalf("plan length = %d, want 8", got)
+	if got := len(orch.worker.plan); got != 9 {
+		t.Fatalf("plan length = %d, want 9", got)
 	}
 	wantPlan := []struct {
 		name     string
@@ -287,6 +296,7 @@ func TestNewConfigValidationAndDefaults(t *testing.T) {
 		{"anonymize_orders", 6},
 		{"evict_search", 7},
 		{"revoke_keys", 8},
+		{"verify_and_sign", 9},
 	}
 	for i, want := range wantPlan {
 		got := orch.worker.plan[i]
@@ -294,5 +304,114 @@ func TestNewConfigValidationAndDefaults(t *testing.T) {
 			t.Fatalf("plan[%d] = (%s, %d), want (%s, %d)",
 				i, got.Name, got.Position, want.name, want.position)
 		}
+	}
+}
+
+func TestVerifierClientVerify(t *testing.T) {
+	userID := pgtype.UUID{Bytes: [16]byte{1}, Valid: true}
+	requestID := pgtype.UUID{Bytes: [16]byte{2}, Valid: true}
+	epoch := int64(3)
+
+	_, privateKey, err := evidence.GenerateSigningKey()
+	if err != nil {
+		t.Fatalf("generate signing key: %v", err)
+	}
+	zero := int64(0)
+	retained := int64(2)
+	payload := evidence.Payload{
+		SchemaVersion:      evidence.SchemaVersion,
+		RequestID:          requestID.String(),
+		SubjectRef:         evidence.SubjectRef(bytes.Repeat([]byte{7}, 32), userID.String()),
+		TombstoneEpoch:     epoch,
+		VerifiedAt:         "2026-12-21T20:00:00Z",
+		VerifierKeyID:      "verifier-test",
+		RegisteredServices: []string{"orders", "profile", "search"},
+		PolicyManifestHash: "sha256:" + strings.Repeat("a", 64),
+		Services: []evidence.ServiceResult{
+			{Name: "orders", ResidualPII: 0, RetainedRecords: &retained, BrokenReferences: &zero, CheckedAt: "2026-12-21T19:59:59Z"},
+			{Name: "profile", ResidualPII: 0, CheckedAt: "2026-12-21T19:59:59Z"},
+			{Name: "search", ResidualPII: 0, OutboxPending: &zero, IndexLagMS: &zero, CheckedAt: "2026-12-21T19:59:59Z"},
+		},
+		KeyRevocation: evidence.KeyRevocation{
+			Revoked:     true,
+			RevokedAt:   "2026-12-21T19:59:58Z",
+			LedgerIndex: 1,
+			LedgerHash:  strings.Repeat("b", 64),
+		},
+		Limitations: evidence.DefaultLimitations(),
+	}
+	payloadBytes, err := evidence.MarshalPayload(payload)
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	_, envelope, err := evidence.SignPayload(payloadBytes, "verifier-test", privateKey)
+	if err != nil {
+		t.Fatalf("sign payload: %v", err)
+	}
+	responseBody := append([]byte("\n"), envelope...)
+	responseBody = append(responseBody, '\n')
+
+	requestSeen := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/internal/v1/evidence" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		var body verifierEvidenceRequest
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode evidence request: %v", err)
+		}
+		if body.RequestID != requestID || body.UserID != userID || body.TombstoneEpoch != epoch {
+			t.Errorf("evidence request = %+v, want request=%s user=%s epoch=%d",
+				body, requestID.String(), userID.String(), epoch)
+		}
+		requestSeen = true
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(responseBody)
+	}))
+	defer server.Close()
+
+	client := &verifierClient{http: server.Client(), baseURL: server.URL}
+	raw, err := client.Verify(context.Background(), Request{
+		RequestID:      requestID,
+		UserID:         userID,
+		TombstoneEpoch: &epoch,
+	})
+	if err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	if !requestSeen {
+		t.Fatal("verifier endpoint was not called")
+	}
+	if !bytes.Equal(raw, responseBody) {
+		t.Fatalf("raw evidence = %q, want exact response %q", raw, responseBody)
+	}
+
+	if _, err := client.Verify(context.Background(), Request{RequestID: requestID, UserID: userID}); err == nil {
+		t.Fatal("Verify without epoch succeeded")
+	} else {
+		var stepErr *StepError
+		if !errors.As(err, &stepErr) || stepErr.Retryable {
+			t.Fatalf("missing epoch error = %#v, want non-retryable StepError", err)
+		}
+	}
+
+	// Malformed evidence is terminal and never leaks response bodies.
+	badServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"error":{"code":"SECRET","message":"SECRET_PII"}}`)
+	}))
+	defer badServer.Close()
+	badClient := &verifierClient{http: badServer.Client(), baseURL: badServer.URL}
+	_, err = badClient.Verify(context.Background(), Request{
+		RequestID:      requestID,
+		UserID:         userID,
+		TombstoneEpoch: &epoch,
+	})
+	var stepErr *StepError
+	if !errors.As(err, &stepErr) || stepErr.Retryable {
+		t.Fatalf("invalid evidence error = %#v, want non-retryable StepError", err)
+	}
+	if stepErr.Message != "verifier: invalid evidence response" {
+		t.Fatalf("invalid evidence message = %q", stepErr.Message)
 	}
 }
