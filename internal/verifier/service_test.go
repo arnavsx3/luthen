@@ -496,3 +496,222 @@ func TestVerifierBoundedWaitFailsWithoutSignature(t *testing.T) {
 		}
 	}
 }
+
+func TestVerifierFailsClosedForEachCheck(t *testing.T) {
+	cases := []struct {
+		name      string
+		service   string
+		reply     stubReply
+		wantCheck string
+	}{
+		{
+			name:    "orders residual pii",
+			service: "orders",
+			reply: stubReply{body: map[string]any{
+				"service": "orders", "residual_pii": 1, "retained_records": 2,
+				"broken_references": 0, "checked_at": testCheckTime.Format(time.RFC3339Nano),
+			}},
+			wantCheck: "orders_residual_pii",
+		},
+		{
+			name:    "orders broken references",
+			service: "orders",
+			reply: stubReply{body: map[string]any{
+				"service": "orders", "residual_pii": 0, "retained_records": 2,
+				"broken_references": 2, "checked_at": testCheckTime.Format(time.RFC3339Nano),
+			}},
+			wantCheck: "orders_broken_references",
+		},
+		{
+			name:    "orders invalid response",
+			service: "orders",
+			reply: stubReply{body: map[string]any{
+				"service": "profile", "residual_pii": 0, "retained_records": 2,
+				"broken_references": 0, "checked_at": testCheckTime.Format(time.RFC3339Nano),
+			}},
+			wantCheck: "orders_invalid_response",
+		},
+		{
+			name:    "profile residual pii",
+			service: "profile",
+			reply: stubReply{body: map[string]any{
+				"service": "profile", "residual_pii": 3, "checked_at": testCheckTime.Format(time.RFC3339Nano),
+			}},
+			wantCheck: "profile_residual_pii",
+		},
+		{
+			name:    "profile zero checked_at",
+			service: "profile",
+			reply: stubReply{body: map[string]any{
+				"service": "profile", "residual_pii": 0, "checked_at": "0001-01-01T00:00:00Z",
+			}},
+			wantCheck: "profile_invalid_response",
+		},
+		{
+			name:    "search residual pii",
+			service: "search",
+			reply: stubReply{body: map[string]any{
+				"service": "search", "residual_pii": 1, "source_residual_docs": 1,
+				"derived_residual_docs": 0, "outbox_pending": 0, "index_lag_ms": 0,
+				"checked_at": testCheckTime.Format(time.RFC3339Nano),
+			}},
+			wantCheck: "search_residual_pii",
+		},
+		{
+			name:    "search derived residual",
+			service: "search",
+			reply: stubReply{body: map[string]any{
+				"service": "search", "residual_pii": 1, "source_residual_docs": 0,
+				"derived_residual_docs": 1, "outbox_pending": 0, "index_lag_ms": 0,
+				"checked_at": testCheckTime.Format(time.RFC3339Nano),
+			}},
+			wantCheck: "search_derived_residual",
+		},
+		{
+			name:    "search outbox pending",
+			service: "search",
+			reply: stubReply{body: map[string]any{
+				"service": "search", "residual_pii": 0, "source_residual_docs": 0,
+				"derived_residual_docs": 0, "outbox_pending": 1, "index_lag_ms": 10,
+				"checked_at": testCheckTime.Format(time.RFC3339Nano),
+			}},
+			wantCheck: "search_outbox_pending",
+		},
+		{
+			name:    "search inconsistent residual",
+			service: "search",
+			reply: stubReply{body: map[string]any{
+				"service": "search", "residual_pii": 0, "source_residual_docs": 1,
+				"derived_residual_docs": 1, "outbox_pending": 0, "index_lag_ms": 0,
+				"checked_at": testCheckTime.Format(time.RFC3339Nano),
+			}},
+			wantCheck: "search_invalid_response",
+		},
+		{
+			name:      "service returns 500",
+			service:   "profile",
+			reply:     stubReply{status: http.StatusInternalServerError, body: map[string]any{"error": map[string]any{"code": "internal"}}},
+			wantCheck: "profile_unavailable",
+		},
+		{
+			name:      "service returns malformed json",
+			service:   "orders",
+			reply:     stubReply{raw: `{"service":`},
+			wantCheck: "orders_unavailable",
+		},
+		{
+			name:    "keys not revoked",
+			service: "keys",
+			reply: stubReply{body: map[string]any{
+				"user_id": testUserID.String(), "revoked": false, "revoked_at": nil,
+				"ledger_index": 0, "ledger_hash": "",
+			}},
+			wantCheck: "keys_not_revoked",
+		},
+		{
+			name:    "keys wrong user",
+			service: "keys",
+			reply: stubReply{body: map[string]any{
+				"user_id": "33333333-3333-4333-8333-333333333333", "revoked": true,
+				"revoked_at":   testRevokedTime.Format(time.RFC3339Nano),
+				"ledger_index": 1, "ledger_hash": testLedger,
+			}},
+			wantCheck: "keys_invalid_record",
+		},
+		{
+			name:    "keys missing revoked_at",
+			service: "keys",
+			reply: stubReply{body: map[string]any{
+				"user_id": testUserID.String(), "revoked": true, "revoked_at": nil,
+				"ledger_index": 1, "ledger_hash": testLedger,
+			}},
+			wantCheck: "keys_invalid_record",
+		},
+		{
+			name:    "keys bad ledger hash",
+			service: "keys",
+			reply: stubReply{body: map[string]any{
+				"user_id": testUserID.String(), "revoked": true,
+				"revoked_at":   testRevokedTime.Format(time.RFC3339Nano),
+				"ledger_index": 1, "ledger_hash": "short",
+			}},
+			wantCheck: "keys_invalid_record",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newVerifierHarness(t, 100*time.Millisecond, 50*time.Millisecond)
+			h.backend.setSequence(tc.service, tc.reply)
+			rec := h.doRequest(t, validEvidenceRequestBody())
+			if rec.Code != http.StatusConflict {
+				t.Fatalf("status = %d, want 409; body = %s", rec.Code, rec.Body.String())
+			}
+			var apiErr api.ErrorResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &apiErr); err != nil {
+				t.Fatalf("decode error: %v", err)
+			}
+			if apiErr.Error.Code != "verification_failed" {
+				t.Fatalf("error code = %q", apiErr.Error.Code)
+			}
+			encodedDetails, _ := json.Marshal(apiErr.Error.Details)
+			var details verificationFailedDetails
+			if err := json.Unmarshal(encodedDetails, &details); err != nil {
+				t.Fatalf("decode details: %v", err)
+			}
+			found := false
+			for _, check := range details.FailedChecks {
+				if check == tc.wantCheck {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("failed_checks = %v, want %q", details.FailedChecks, tc.wantCheck)
+			}
+			if bytes.Contains(rec.Body.Bytes(), []byte("signature_b64")) ||
+				bytes.Contains(rec.Body.Bytes(), []byte("payload_b64")) {
+				t.Fatalf("failed verification returned evidence: %s", rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestVerifierFailsClosedWhenRegisteredServiceIsUnreachable(t *testing.T) {
+	h := newVerifierHarness(t, 100*time.Millisecond, 50*time.Millisecond)
+	// Point only Profile at a closed listener; every other dependency still
+	// returns clean data, so missing registered service is the sole failure.
+	closed := httptest.NewServer(http.NewServeMux())
+	closedURL := closed.URL
+	closed.Close()
+
+	svc, err := NewService(Config{
+		ProfileURL:   closedURL,
+		OrdersURL:    h.urls["orders"],
+		SearchURL:    h.urls["search"],
+		KeysURL:      h.urls["keys"],
+		Manifest:     h.manifest,
+		SigningKey:   h.key,
+		KeyID:        testKeyID,
+		Pepper:       bytes.Repeat([]byte{0x42}, 32),
+		Wait:         100 * time.Millisecond,
+		PollInterval: 50 * time.Millisecond,
+		CallTimeout:  time.Second,
+		HTTPClient:   h.http,
+		Clock:        h.clock,
+		Sleep:        h.sleeper.Sleep,
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	h.service = svc
+	rec := h.doRequest(t, validEvidenceRequestBody())
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409; body = %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"failed_checks":["profile_unavailable"]`) {
+		t.Fatalf("body = %s", rec.Body.String())
+	}
+	if h.sleeper.count() != 2 {
+		t.Fatalf("sleeps = %d, want 2", h.sleeper.count())
+	}
+}
