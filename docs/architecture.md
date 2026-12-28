@@ -1,6 +1,6 @@
 # Architecture
 
-**Status:** design accepted; M5 complete (Keys, ledger-first scoped revocation, orchestrator step 8, encrypted backup/restore), M6 is next.
+**Status:** design accepted; M6 complete (Verifier, signed evidence, orchestrator step 9 `verify_and_sign`, offline report/verify CLI), M7 is next.
 **Audience:** anyone who wants to understand Luthen without reading every ADR first.
 **Companion documents:** [Implementation guide](implementation.md) ·
 [ADRs](adr/README.md) · [Handoff](../handoff.md)

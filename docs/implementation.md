@@ -1,6 +1,6 @@
 # Implementation guide
 
-**Status:** design accepted; **M5 complete** (Keys service, ledger-first scoped key revocation, orchestrator step 8, encrypted backup/restore and key-DB restore scripts; all eight current steps). M6 is next.
+**Status:** design accepted; **M6 complete** (Verifier service, Ed25519-signed evidence, orchestrator step 9 `verify_and_sign`, offline `luthen report`/`verify` CLI, and local key/pepper generation; all nine current steps). M7 is next.
 **Audience:** whoever is building the next milestone.
 **Read first:** [Architecture](architecture.md) and [AGENTS.md](../AGENTS.md). The ADRs are
 linked throughout.
@@ -936,7 +936,7 @@ alongside with orchestrator step added when ready)
 **Acceptance:** delete user → unwrap and get-or-create fail; restore key DB from backup
 still fails (ledger intact); old wrapped DEK/key_id still fails; torn EOF recovered.
 
-### M6 — Verifier, evidence, offline CLI
+### M6 — Verifier, evidence, offline CLI (complete)
 
 **ADR:** [007](adr/007-signed-evidence.md) · **Depends on:** M5
 
@@ -996,8 +996,11 @@ handoff/implementation when implemented:
 
 - Exact retry/lease/verify-wait defaults (env-overridable; pick values that make local
   acceptance quick and tests controllable).
-- Exact Ed25519 private key file encoding (documented in `.env.example`/README at M6;
-  seed base64 + public key JSON is the suggested simple option).
+- [Decided in M6] Local verifier signing key file is base64 of the 32-byte Ed25519 seed
+  plus a trailing newline (mode 0600); the public trusted-key file is
+  `{"key_id":"...","public_key_b64":"<32-byte public key>"}`. `make keys` (`make up` runs it)
+  creates both under gitignored `secrets/` and stores `VERIFIER_SUBJECT_PEPPER_B64` in
+  `.env`. Verifier `VERIFY_WAIT` defaults to 5s, poll interval 200ms, per-call timeout 2s.
 - [Decided in M0] `/readyz` pings the service DB(s) and checks that a known schema table
   exists (`tombstones`, `profiles`, `orders`, `documents` in both search DBs,
   `deletion_requests`, `user_keys`); keys also checks ledger readability. Missing schema

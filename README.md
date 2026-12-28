@@ -6,10 +6,10 @@ Luthen is a distributed data deletion orchestrator. One request deletes or anony
 
 Named after Luthen Rael from *Andor* — a spymaster who erases identities and keeps the receipts.
 
-**Status:** M5 complete — Keys service with ledger-first scoped key revocation, orchestrator
-step 8 (`revoke_keys`), encrypted backup/restore helper and CLI, local `BlobStore`, key-DB
-backup/restore scripts, and torn-EOF recovery are verified alongside all prior steps. M6
-(Verifier, signed evidence, offline verify CLI) is next.
+**Status:** M6 complete — Verifier service with bounded convergence polling and Ed25519
+signing, orchestrator step 9 (`verify_and_sign`), signed evidence envelope storage/endpoint,
+offline `luthen verify` CLI, and local key/pepper generation are verified alongside all
+prior steps. M7 (demo, randomized correctness harness, polish) is next.
 
 ## Why
 
@@ -62,7 +62,7 @@ Each service owns its own Postgres database. The only cross-service state is the
 
 ## v1 scope
 
-- **Services:** Identity, Profile, Orders, Search, Keys, Orchestrator, Verifier CLI.
+- **Services:** Identity, Profile, Orders, Search, Keys, Orchestrator, Verifier.
 - **Stack:** Go, Postgres (separate logical DBs), REST, Docker Compose, local encrypted blob store, append-only ledger file, Ed25519.
 - **No:** analytics service, legal holds, chaos/load testing, external search engine, MinIO/S3, KMS/HSM, key rotation, UI, multi-region, Kubernetes, Temporal, Kafka.
 
@@ -90,8 +90,8 @@ Each service owns its own Postgres database. The only cross-service state is the
 | M3 | Orders anonymize + retain |
 | M4 | Search source + outbox + worker + derived index |
 | M5 | Keys + revocation ledger + encrypted backups | Done |
-| M6 | Verifier + signed evidence | Next |
-| M7 | Demo, README, tests, resume bullets |
+| M6 | Verifier + signed evidence | Done |
+| M7 | Demo, README, tests, resume bullets | Next |
 
 ## Documentation
 
@@ -111,12 +111,16 @@ make health    # check /healthz and /readyz on all seven services
 make seed      # reset and insert the synthetic demo fixture
 make test
 make integration
-./scripts/acceptance-m5.sh
+./scripts/acceptance-m6.sh
 go vet ./...
 ```
 
 Local secrets: clean-checkout Compose starts with a documented local-dev default KEK.
 Run `make secrets` to generate a random `LUTHEN_KEK_B64` into gitignored `.env` (mode 600).
+`make up` also runs `make keys`, which generates a local verifier Ed25519 keypair under
+gitignored `secrets/` (`verifier-signing-key` mode 0600 and public `trusted-key.json`) and a
+random subject pepper in `.env`. Never commit `.env`, `secrets/`, or real keys; delete both
+files to rotate local keys and re-run `make keys`.
 
 ## Name
 
