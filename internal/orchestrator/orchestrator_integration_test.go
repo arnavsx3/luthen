@@ -19,12 +19,14 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/arnavsx3/luthen/internal/api"
+	"github.com/arnavsx3/luthen/internal/evidence"
 	"github.com/arnavsx3/luthen/internal/identity"
 	"github.com/arnavsx3/luthen/internal/keys"
 	"github.com/arnavsx3/luthen/internal/orders"
 	"github.com/arnavsx3/luthen/internal/profile"
 	"github.com/arnavsx3/luthen/internal/search"
 	"github.com/arnavsx3/luthen/internal/testutil"
+	"github.com/arnavsx3/luthen/internal/verifier"
 )
 
 var orchestratorTestClockStart = time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -65,9 +67,31 @@ type orchestratorTestEnv struct {
 	ordersServer     *httptest.Server
 	searchServer     *httptest.Server
 	keysServer       *httptest.Server
+	verifierServer   *httptest.Server
 	searchService    *search.Service
 	keysService      *keys.Service
 	clock            *fakeClock
+	manifest         *evidence.Manifest
+	trustedKey       evidence.TrustedKey
+	verifierPepper   []byte
+	evidenceCapture  *evidenceCapture
+}
+
+type evidenceCapture struct {
+	mu   sync.Mutex
+	last []byte
+}
+
+func (c *evidenceCapture) record(body []byte) {
+	c.mu.Lock()
+	c.last = append([]byte(nil), body...)
+	c.mu.Unlock()
+}
+
+func (c *evidenceCapture) get() []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]byte(nil), c.last...)
 }
 
 func newOrchestratorTestEnv(t *testing.T) *orchestratorTestEnv {
@@ -103,7 +127,77 @@ func newOrchestratorTestEnv(t *testing.T) *orchestratorTestEnv {
 	env.ordersServer = newOrdersTestServer(t, env.ordersPool)
 	env.searchService, env.searchServer = newSearchTestServer(t, env.searchSourcePool, env.searchIndexPool)
 	env.keysService, env.keysServer = newKeysTestServer(t, env.keysPool)
+	manifest, err := evidence.LoadManifestFile(filepath.Join("..", "..", "config", "policy-manifest.json"))
+	if err != nil {
+		t.Fatalf("load test manifest: %v", err)
+	}
+	env.manifest = manifest
+	env.verifierPepper = bytes.Repeat([]byte{0x5a}, 32)
+	env.verifierServer, env.trustedKey, env.evidenceCapture = env.startVerifier(t, env.verifierPepper, nil)
 	return env
+}
+
+func (e *orchestratorTestEnv) startVerifier(
+	t *testing.T,
+	pepper []byte,
+	configure func(*verifier.Config),
+) (*httptest.Server, evidence.TrustedKey, *evidenceCapture) {
+	t.Helper()
+	publicKey, privateKey, err := evidence.GenerateSigningKey()
+	if err != nil {
+		t.Fatalf("generate verifier key: %v", err)
+	}
+	keyID := "verifier-test-1"
+	cfg := verifier.Config{
+		ProfileURL:   e.profileServer.URL,
+		OrdersURL:    e.ordersServer.URL,
+		SearchURL:    e.searchServer.URL,
+		KeysURL:      e.keysServer.URL,
+		Manifest:     e.manifest,
+		SigningKey:   privateKey,
+		KeyID:        keyID,
+		Pepper:       pepper,
+		Wait:         2 * time.Second,
+		PollInterval: 25 * time.Millisecond,
+		CallTimeout:  2 * time.Second,
+		HTTPClient:   e.profileServer.Client(),
+	}
+	if configure != nil {
+		configure(&cfg)
+	}
+	svc, err := verifier.NewService(cfg, testutil.DiscardLogger())
+	if err != nil {
+		t.Fatalf("new test verifier: %v", err)
+	}
+	mux := api.NewMux(testutil.DiscardLogger(), "verifier")
+	svc.Register(mux)
+	capture := &evidenceCapture{}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/internal/v1/evidence" {
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, r)
+			body := rec.Body.Bytes()
+			for key, values := range rec.Header() {
+				for _, value := range values {
+					w.Header().Add(key, value)
+				}
+			}
+			w.WriteHeader(rec.Code)
+			_, _ = w.Write(body)
+			if rec.Code == http.StatusOK {
+				capture.record(body)
+			}
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	trusted := evidence.TrustedKey{KeyID: keyID, PublicKey: publicKey}
+	if cfg.KeyID != keyID {
+		trusted.KeyID = cfg.KeyID
+	}
+	return server, trusted, capture
 }
 
 func newIdentityTestServer(t *testing.T, pool *pgxpool.Pool) *httptest.Server {
@@ -188,6 +282,7 @@ func (e *orchestratorTestEnv) newOrchestrator(t *testing.T, configure func(*Conf
 		OrdersURL:   e.ordersServer.URL,
 		SearchURL:   e.searchServer.URL,
 		KeysURL:     e.keysServer.URL,
+		VerifierURL: e.verifierServer.URL,
 		Clock:       e.clock,
 	}
 	if configure != nil {
@@ -484,8 +579,8 @@ func TestOrchestratorRequestLifecycleAndIdempotency(t *testing.T) {
 		status.LastError != nil || status.EvidenceAvailable {
 		t.Fatalf("initial status = %+v", status)
 	}
-	if len(status.Steps) != 8 {
-		t.Fatalf("initial steps = %+v, want 8 steps", status.Steps)
+	if len(status.Steps) != 9 {
+		t.Fatalf("initial steps = %+v, want 9 steps", status.Steps)
 	}
 	wantSteps := []struct {
 		name     string
@@ -499,6 +594,7 @@ func TestOrchestratorRequestLifecycleAndIdempotency(t *testing.T) {
 		{"anonymize_orders", 6},
 		{"evict_search", 7},
 		{"revoke_keys", 8},
+		{"verify_and_sign", 9},
 	}
 	for i, want := range wantSteps {
 		step := status.Steps[i]
@@ -507,12 +603,12 @@ func TestOrchestratorRequestLifecycleAndIdempotency(t *testing.T) {
 		}
 	}
 
-	evidence := mustDoTestJSON(t, server.Client(), ctx, http.MethodGet,
+	evidenceResp := mustDoTestJSON(t, server.Client(), ctx, http.MethodGet,
 		server.URL+"/v1/deletion-requests/"+created.RequestID.String()+"/evidence", nil, nil)
-	if evidence.Status != http.StatusConflict {
-		t.Fatalf("early evidence status = %d, want 409; body=%s", evidence.Status, evidence.Body)
+	if evidenceResp.Status != http.StatusConflict {
+		t.Fatalf("early evidence status = %d, want 409; body=%s", evidenceResp.Status, evidenceResp.Body)
 	}
-	if code, _ := decodeErrorPayload(t, evidence.Body); code != "evidence_not_ready" {
+	if code, _ := decodeErrorPayload(t, evidenceResp.Body); code != "evidence_not_ready" {
 		t.Fatalf("early evidence code = %q, want evidence_not_ready", code)
 	}
 
@@ -841,9 +937,10 @@ func TestOrchestratorRequestLifecycleAndIdempotency(t *testing.T) {
 		t.Fatalf("RunOnce step 8 = (%t, %v), want (true, nil)", didWork, err)
 	}
 	status = getTestStatus(t, server.Client(), ctx, server.URL, created.RequestID.String())
-	if status.Status != RequestCompleted || status.CompletedAt == nil || status.LastError != nil ||
-		status.EvidenceAvailable || status.TombstoneEpoch == nil || *status.TombstoneEpoch != 1 {
-		t.Fatalf("completed status = %+v", status)
+	if status.Status != RequestRunning || status.CompletedAt != nil || status.LastError != nil ||
+		status.EvidenceAvailable || status.Steps[7].Status != StepDone ||
+		status.Steps[8].Status != StepPending || status.TombstoneEpoch == nil || *status.TombstoneEpoch != 1 {
+		t.Fatalf("status after step 8 = %+v", status)
 	}
 	afterRevoke := mustDoTestJSON(t, env.keysServer.Client(), ctx, http.MethodPost,
 		env.keysServer.URL+"/internal/v1/keys/unwrap", nil,
@@ -880,11 +977,58 @@ func TestOrchestratorRequestLifecycleAndIdempotency(t *testing.T) {
 		t.Fatalf("live keys after revoke = %d, want 0", liveKeys)
 	}
 
+	// Step 9: Verify attestations, sign exact payload bytes, store the raw
+	// envelope atomically, and complete the request.
+	didWork, err = orch.RunOnce(ctx)
+	if err != nil || !didWork {
+		t.Fatalf("RunOnce step 9 = (%t, %v), want (true, nil)", didWork, err)
+	}
+	status = getTestStatus(t, server.Client(), ctx, server.URL, created.RequestID.String())
+	if status.Status != RequestCompleted || status.CompletedAt == nil || status.LastError != nil ||
+		!status.EvidenceAvailable || status.TombstoneEpoch == nil || *status.TombstoneEpoch != 1 {
+		t.Fatalf("completed status = %+v", status)
+	}
 	for i, step := range status.Steps {
 		if step.Status != StepDone || step.Attempts != 1 || step.LastError != nil {
 			t.Fatalf("completed step %d = %+v", i, step)
 		}
 	}
+	evidenceResp = mustDoTestJSON(t, server.Client(), ctx, http.MethodGet,
+		server.URL+"/v1/deletion-requests/"+created.RequestID.String()+"/evidence", nil, nil)
+	if evidenceResp.Status != http.StatusOK {
+		t.Fatalf("evidence status = %d, want 200; body=%s", evidenceResp.Status, evidenceResp.Body)
+	}
+	captured := env.evidenceCapture.get()
+	if len(captured) == 0 {
+		t.Fatal("verifier did not return evidence")
+	}
+	if !bytes.Equal(evidenceResp.Body, captured) {
+		t.Fatalf("stored evidence = %q, want exact verifier bytes %q", evidenceResp.Body, captured)
+	}
+	envelope, payload, err := evidence.VerifyEnvelope(evidenceResp.Body, env.trustedKey, env.manifest)
+	if err != nil {
+		t.Fatalf("VerifyEnvelope: %v", err)
+	}
+	if envelope.KeyID != env.trustedKey.KeyID ||
+		payload.RequestID != created.RequestID.String() ||
+		payload.SubjectRef != evidence.SubjectRef(env.verifierPepper, userID.String()) ||
+		payload.TombstoneEpoch != 1 ||
+		payload.PolicyManifestHash != env.manifest.Hash ||
+		payload.KeyRevocation.LedgerIndex != 1 {
+		t.Fatalf("evidence payload = %+v", payload)
+	}
+	for _, forbidden := range []string{
+		userID.String(),
+		"synthetic.user@example.test",
+		"Synthetic User",
+		"1 Synthetic Street, Testville",
+		"+1-555-0100",
+	} {
+		if bytes.Contains(evidenceResp.Body, []byte(forbidden)) {
+			t.Fatalf("evidence contains forbidden value %q", forbidden)
+		}
+	}
+
 	profileRead = mustDoTestJSON(t, env.profileServer.Client(), ctx, http.MethodGet,
 		env.profileServer.URL+"/v1/profiles/"+userID.String(), nil, nil)
 	if profileRead.Status != http.StatusNotFound {
@@ -911,26 +1055,6 @@ func TestOrchestratorRequestLifecycleAndIdempotency(t *testing.T) {
 		t.Fatalf("RunOnce after completion = (%t, %v), want (false, nil)", didWork, err)
 	}
 
-	// Evidence is served byte-for-byte when stored (M6 signs/stores real evidence).
-	rawEnvelope := []byte("{\n  \"payload_b64\" : \"abc\",\n  \"signature_b64\":\"def\",\n  \"key_id\":\"test-key\"\n}\n")
-	if _, err := env.orchPool.Exec(ctx, `
-		INSERT INTO evidence_reports (request_id, envelope) VALUES ($1, $2)
-	`, created.RequestID, rawEnvelope); err != nil {
-		t.Fatalf("insert evidence report: %v", err)
-	}
-	status = getTestStatus(t, server.Client(), ctx, server.URL, created.RequestID.String())
-	if !status.EvidenceAvailable {
-		t.Fatalf("status after evidence insert = %+v, want evidence_available true", status)
-	}
-	evidence = mustDoTestJSON(t, server.Client(), ctx, http.MethodGet,
-		server.URL+"/v1/deletion-requests/"+created.RequestID.String()+"/evidence", nil, nil)
-	if evidence.Status != http.StatusOK {
-		t.Fatalf("evidence status = %d, want 200; body=%s", evidence.Status, evidence.Body)
-	}
-	if !bytes.Equal(evidence.Body, rawEnvelope) {
-		t.Fatalf("evidence body = %q, want exact %q", evidence.Body, rawEnvelope)
-	}
-
 	// Replaying the completed key returns the same request ID and status.
 	replay := mustDoTestJSON(t, server.Client(), ctx, http.MethodPost, server.URL+"/v1/deletion-requests",
 		map[string]string{"Idempotency-Key": key},
@@ -951,6 +1075,171 @@ func TestOrchestratorRequestLifecycleAndIdempotency(t *testing.T) {
 		"after-complete-"+testutil.MustUUID(t).String(), userID)
 	if newReq.RequestID == created.RequestID || newReq.Status != RequestPending {
 		t.Fatalf("new request after completion = %+v", newReq)
+	}
+}
+
+func runDeletionSteps(t *testing.T, orch *Orchestrator, ctx context.Context, count int) {
+	t.Helper()
+	for i := 1; i <= count; i++ {
+		didWork, err := orch.RunOnce(ctx)
+		if err != nil || !didWork {
+			t.Fatalf("RunOnce step %d = (%t, %v), want (true, nil)", i, didWork, err)
+		}
+	}
+}
+
+func TestOrchestratorVerifyAndSignFailsClosedAndRetries(t *testing.T) {
+	env := newOrchestratorTestEnv(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	cases := []struct {
+		name     string
+		wait     time.Duration
+		ordersFn func(t *testing.T) string
+	}{
+		{
+			name: "missing service",
+			wait: 150 * time.Millisecond,
+			ordersFn: func(t *testing.T) string {
+				closed := httptest.NewServer(http.NewServeMux())
+				url := closed.URL
+				closed.Close()
+				return url
+			},
+		},
+		{
+			name: "failing attestation",
+			wait: 100 * time.Millisecond,
+			ordersFn: func(t *testing.T) string {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method != http.MethodGet ||
+						!strings.HasSuffix(r.URL.Path, "/attestation") {
+						http.NotFound(w, r)
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"service":"orders","residual_pii":1,"retained_records":1,"broken_references":0,"checked_at":"2026-12-21T20:00:00Z"}`)
+				}))
+				t.Cleanup(server.Close)
+				return server.URL
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			failingVerifier, _, _ := env.startVerifier(t, env.verifierPepper, func(cfg *verifier.Config) {
+				cfg.OrdersURL = tc.ordersFn(t)
+				cfg.Wait = tc.wait
+				cfg.PollInterval = 25 * time.Millisecond
+				cfg.CallTimeout = 100 * time.Millisecond
+			})
+			orch, server := env.newOrchestrator(t, func(cfg *Config) {
+				cfg.VerifierURL = failingVerifier.URL
+			})
+			userID := testutil.MustUUID(t)
+			created := createTestRequest(t, server.Client(), ctx, server.URL,
+				"verify-fail-"+testutil.MustUUID(t).String(), userID)
+			runDeletionSteps(t, orch, ctx, 8)
+			drainSearchOutbox(t, env, ctx)
+
+			start := time.Now()
+			didWork, err := orch.RunOnce(ctx)
+			elapsed := time.Since(start)
+			if err != nil || !didWork {
+				t.Fatalf("RunOnce step 9 = (%t, %v), want (true, nil)", didWork, err)
+			}
+			if elapsed < tc.wait {
+				t.Fatalf("verification failed after %s, want bounded wait of at least %s", elapsed, tc.wait)
+			}
+			if elapsed > 5*time.Second {
+				t.Fatalf("verification took %s, want bounded wait near %s", elapsed, tc.wait)
+			}
+
+			status := getTestStatus(t, server.Client(), ctx, server.URL, created.RequestID.String())
+			if status.Status != RequestRunning || status.CompletedAt != nil ||
+				status.EvidenceAvailable {
+				t.Fatalf("status after failed verification = %+v", status)
+			}
+			step := status.Steps[8]
+			if step.Status != StepPending || step.Attempts != 1 || step.LastError == nil {
+				t.Fatalf("step 9 after failed verification = %+v", step)
+			}
+			if !strings.Contains(*step.LastError, "verification_failed") ||
+				strings.Contains(*step.LastError, "SECRET") {
+				t.Fatalf("step 9 last_error = %q", *step.LastError)
+			}
+			if status.LastError == nil || !strings.Contains(*status.LastError, "verification_failed") {
+				t.Fatalf("request last_error = %v", status.LastError)
+			}
+
+			var evidenceCount int64
+			if err := env.orchPool.QueryRow(ctx, `
+				SELECT count(*) FROM evidence_reports WHERE request_id = $1
+			`, created.RequestID).Scan(&evidenceCount); err != nil {
+				t.Fatalf("count evidence after failed verification: %v", err)
+			}
+			if evidenceCount != 0 {
+				t.Fatalf("evidence rows after failed verification = %d, want 0", evidenceCount)
+			}
+			evidenceResp := mustDoTestJSON(t, server.Client(), ctx, http.MethodGet,
+				server.URL+"/v1/deletion-requests/"+created.RequestID.String()+"/evidence", nil, nil)
+			if evidenceResp.Status != http.StatusConflict {
+				t.Fatalf("evidence after failed verification status = %d, want 409; body=%s",
+					evidenceResp.Status, evidenceResp.Body)
+			}
+			if code, _ := decodeErrorPayload(t, evidenceResp.Body); code != "evidence_not_ready" {
+				t.Fatalf("evidence after failed verification code = %q, want evidence_not_ready", code)
+			}
+		})
+	}
+}
+
+func TestOrchestratorVerifyAndSignPreservesFirstEvidence(t *testing.T) {
+	env := newOrchestratorTestEnv(t)
+	orch, server := env.newOrchestrator(t, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	userID := testutil.MustUUID(t)
+	created := createTestRequest(t, server.Client(), ctx, server.URL,
+		"preserve-evidence-"+testutil.MustUUID(t).String(), userID)
+	runDeletionSteps(t, orch, ctx, 8)
+	drainSearchOutbox(t, env, ctx)
+
+	original := []byte("{\n  \"payload_b64\" : \"first\",\n  \"signature_b64\" : \"first\",\n  \"key_id\" : \"first\"\n}\n")
+	if _, err := env.orchPool.Exec(ctx, `
+		INSERT INTO evidence_reports (request_id, envelope) VALUES ($1, $2)
+	`, created.RequestID, original); err != nil {
+		t.Fatalf("insert original evidence: %v", err)
+	}
+
+	didWork, err := orch.RunOnce(ctx)
+	if err != nil || !didWork {
+		t.Fatalf("RunOnce step 9 = (%t, %v), want (true, nil)", didWork, err)
+	}
+	status := getTestStatus(t, server.Client(), ctx, server.URL, created.RequestID.String())
+	if status.Status != RequestCompleted || !status.EvidenceAvailable ||
+		status.Steps[8].Status != StepDone {
+		t.Fatalf("status after conflict completion = %+v", status)
+	}
+	evidenceResp := mustDoTestJSON(t, server.Client(), ctx, http.MethodGet,
+		server.URL+"/v1/deletion-requests/"+created.RequestID.String()+"/evidence", nil, nil)
+	if evidenceResp.Status != http.StatusOK {
+		t.Fatalf("evidence status = %d, want 200; body=%s", evidenceResp.Status, evidenceResp.Body)
+	}
+	if !bytes.Equal(evidenceResp.Body, original) {
+		t.Fatalf("evidence body = %q, want preserved first envelope %q", evidenceResp.Body, original)
+	}
+	var evidenceCount int64
+	if err := env.orchPool.QueryRow(ctx, `
+		SELECT count(*) FROM evidence_reports WHERE request_id = $1
+	`, created.RequestID).Scan(&evidenceCount); err != nil {
+		t.Fatalf("count evidence rows: %v", err)
+	}
+	if evidenceCount != 1 {
+		t.Fatalf("evidence rows = %d, want 1", evidenceCount)
 	}
 }
 
