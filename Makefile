@@ -1,8 +1,8 @@
-.PHONY: up down ps logs health migrate seed secrets test integration correctness demo fmt vet
+.PHONY: up down ps logs health migrate seed secrets keys test integration correctness demo fmt vet
 
 COMPOSE ?= docker compose
 
-up:
+up: keys
 	$(COMPOSE) up -d --build
 
 down:
@@ -25,6 +25,9 @@ seed:
 
 secrets:
 	./scripts/generate-secrets.sh
+
+keys:
+	./scripts/generate-keys.sh
 
 test:
 	go test ./...
