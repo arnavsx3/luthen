@@ -182,7 +182,10 @@ services:
       KEYS_URL: http://keys:8085
       VERIFIER_SIGNING_KEY_PATH: /run/secrets/verifier-signing-key
       VERIFIER_KEY_ID: ${VERIFIER_KEY_ID:-verifier-dev-1}
-      VERIFIER_SUBJECT_PEPPER_B64: "${VERIFIER_SUBJECT_PEPPER_B64:?run 'make keys' to generate local verifier secrets}"
+      # Generated into .env by `make keys`, which `make up` runs first. Empty
+      # here lets non-up commands like `docker compose down -v` work from a
+      # clean checkout; the verifier itself fails closed if the pepper is unset.
+      VERIFIER_SUBJECT_PEPPER_B64: "${VERIFIER_SUBJECT_PEPPER_B64:-}"
       VERIFY_WAIT: ${VERIFY_WAIT:-5s}
     ports:
       - "127.0.0.1:8086:8086"
