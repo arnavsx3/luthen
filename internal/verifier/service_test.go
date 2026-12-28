@@ -370,3 +370,129 @@ func TestVerifierProducesVerifiableExactByteEnvelope(t *testing.T) {
 		t.Fatalf("valid first attempt slept %d times", h.sleeper.count())
 	}
 }
+
+func TestVerifierPollsUntilConverged(t *testing.T) {
+	h := newVerifierHarness(t, time.Second, 100*time.Millisecond)
+	h.backend.setSequence("profile",
+		stubReply{body: map[string]any{"service": "profile", "residual_pii": 1, "checked_at": testCheckTime.Format(time.RFC3339Nano)}},
+		defaultStubReply("profile", testUserID.String()),
+	)
+	h.backend.setSequence("orders",
+		stubReply{body: map[string]any{
+			"service": "orders", "residual_pii": 1, "retained_records": 2,
+			"broken_references": 1, "checked_at": testCheckTime.Format(time.RFC3339Nano),
+		}},
+		defaultStubReply("orders", testUserID.String()),
+	)
+	h.backend.setSequence("search",
+		stubReply{body: map[string]any{
+			"service": "search", "residual_pii": 1, "source_residual_docs": 0,
+			"derived_residual_docs": 1, "outbox_pending": 1, "index_lag_ms": 50,
+			"checked_at": testCheckTime.Format(time.RFC3339Nano),
+		}},
+		defaultStubReply("search", testUserID.String()),
+	)
+	h.backend.setSequence("keys",
+		stubReply{body: map[string]any{
+			"user_id": testUserID.String(), "revoked": false, "revoked_at": nil,
+			"ledger_index": 0, "ledger_hash": "",
+		}},
+		defaultStubReply("keys", testUserID.String()),
+	)
+
+	rec := h.doRequest(t, validEvidenceRequestBody())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	trusted := evidence.TrustedKey{KeyID: testKeyID, PublicKey: h.key.Public().(ed25519.PublicKey)}
+	_, payload, err := evidence.VerifyEnvelope(rec.Body.Bytes(), trusted, h.manifest)
+	if err != nil {
+		t.Fatalf("VerifyEnvelope: %v", err)
+	}
+	if h.backend.callCount("profile") != 2 || h.backend.callCount("orders") != 2 ||
+		h.backend.callCount("search") != 2 || h.backend.callCount("keys") != 2 {
+		t.Fatalf("calls = profile:%d orders:%d search:%d keys:%d, want 2 each",
+			h.backend.callCount("profile"), h.backend.callCount("orders"),
+			h.backend.callCount("search"), h.backend.callCount("keys"))
+	}
+	if h.sleeper.count() != 1 {
+		t.Fatalf("sleeps = %d, want 1", h.sleeper.count())
+	}
+	if got := payload.VerifiedAt; got != evidence.FormatTime(testStartTime.Add(100*time.Millisecond)) {
+		t.Fatalf("verified_at = %q, want start+100ms", got)
+	}
+	if payload.Services[2].OutboxPending == nil || *payload.Services[2].OutboxPending != 0 ||
+		payload.Services[2].IndexLagMS == nil || *payload.Services[2].IndexLagMS != 0 {
+		t.Fatalf("converged search result = %+v", payload.Services[2])
+	}
+}
+
+func TestVerifierBoundedWaitFailsWithoutSignature(t *testing.T) {
+	h := newVerifierHarness(t, 500*time.Millisecond, 100*time.Millisecond)
+	h.backend.setSequence("profile",
+		stubReply{body: map[string]any{"service": "profile", "residual_pii": 1, "checked_at": testCheckTime.Format(time.RFC3339Nano)}})
+	h.backend.setSequence("orders",
+		stubReply{body: map[string]any{
+			"service": "orders", "residual_pii": 1, "retained_records": 2,
+			"broken_references": 1, "checked_at": testCheckTime.Format(time.RFC3339Nano),
+		}})
+	h.backend.setSequence("search",
+		stubReply{body: map[string]any{
+			"service": "search", "residual_pii": 1, "source_residual_docs": 1,
+			"derived_residual_docs": 0, "outbox_pending": 1, "index_lag_ms": 50,
+			"checked_at": testCheckTime.Format(time.RFC3339Nano),
+		}})
+	h.backend.setSequence("keys",
+		stubReply{body: map[string]any{
+			"user_id": testUserID.String(), "revoked": false, "revoked_at": nil,
+			"ledger_index": 0, "ledger_hash": "",
+		}})
+
+	rec := h.doRequest(t, validEvidenceRequestBody())
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409; body = %s", rec.Code, rec.Body.String())
+	}
+	var apiErr api.ErrorResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &apiErr); err != nil {
+		t.Fatalf("decode error body: %v", err)
+	}
+	if apiErr.Error.Code != "verification_failed" {
+		t.Fatalf("error code = %q, want verification_failed", apiErr.Error.Code)
+	}
+	encodedDetails, _ := json.Marshal(apiErr.Error.Details)
+	var details verificationFailedDetails
+	if err := json.Unmarshal(encodedDetails, &details); err != nil {
+		t.Fatalf("decode details: %v", err)
+	}
+	wantChecks := []string{
+		"keys_not_revoked",
+		"orders_broken_references",
+		"orders_residual_pii",
+		"profile_residual_pii",
+		"search_outbox_pending",
+		"search_residual_pii",
+		"search_source_residual",
+	}
+	if !reflect.DeepEqual(details.FailedChecks, wantChecks) {
+		t.Fatalf("failed_checks = %v, want %v", details.FailedChecks, wantChecks)
+	}
+	for _, forbidden := range []string{"payload_b64", "signature_b64", testUserID.String(), testPIIEmail, testPIIName} {
+		if bytes.Contains(rec.Body.Bytes(), []byte(forbidden)) {
+			t.Fatalf("failed verification response contains %q: %s", forbidden, rec.Body.String())
+		}
+	}
+
+	// Bounded: attempts at t=0,100,200,300,400,500ms and sleeps of 100ms x5.
+	if h.sleeper.count() != 5 {
+		t.Fatalf("sleeps = %d, want 5", h.sleeper.count())
+	}
+	wantElapsed := 500 * time.Millisecond
+	if got := h.clock.Now().Sub(testStartTime); got != wantElapsed {
+		t.Fatalf("elapsed = %s, want %s", got, wantElapsed)
+	}
+	for _, service := range []string{"profile", "orders", "search", "keys"} {
+		if got := h.backend.callCount(service); got != 6 {
+			t.Fatalf("%s calls = %d, want 6", service, got)
+		}
+	}
+}
