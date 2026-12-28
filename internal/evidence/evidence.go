@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -14,6 +15,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -388,4 +391,189 @@ func hasLimitations(limitations []string) bool {
 		}
 	}
 	return true
+}
+
+// GenerateSigningKey creates a fresh Ed25519 keypair.
+func GenerateSigningKey() (ed25519.PublicKey, ed25519.PrivateKey, error) {
+	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, nil, fmt.Errorf("generate Ed25519 keypair: %w", err)
+	}
+	return publicKey, privateKey, nil
+}
+
+// MarshalSigningKeyFile encodes the 32-byte Ed25519 seed as base64 with a
+// trailing newline. This is the local VERIFIER_SIGNING_KEY_PATH file format.
+func MarshalSigningKeyFile(privateKey ed25519.PrivateKey) ([]byte, error) {
+	if len(privateKey) != ed25519.PrivateKeySize {
+		return nil, errors.New("encode signing key: invalid Ed25519 private key")
+	}
+	seed := privateKey.Seed()
+	return []byte(base64.StdEncoding.EncodeToString(seed) + "\n"), nil
+}
+
+// ParseSigningKey parses the base64 32-byte seed file format.
+func ParseSigningKey(data []byte) (ed25519.PrivateKey, error) {
+	encoded := strings.TrimSpace(string(data))
+	if encoded == "" {
+		return nil, errors.New("parse signing key: file is empty")
+	}
+	seed, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return nil, fmt.Errorf("parse signing key: invalid base64: %w", err)
+	}
+	defer clear(seed)
+	if len(seed) != ed25519.SeedSize {
+		return nil, fmt.Errorf("parse signing key: seed is %d bytes, want %d", len(seed), ed25519.SeedSize)
+	}
+	return ed25519.NewKeyFromSeed(seed), nil
+}
+
+// LoadSigningKey reads and parses a local verifier signing key file.
+func LoadSigningKey(path string) (ed25519.PrivateKey, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read signing key: %w", err)
+	}
+	defer clear(data)
+	return ParseSigningKey(data)
+}
+
+func (k TrustedKey) wire() trustedKeyFile {
+	return trustedKeyFile{
+		KeyID:        k.KeyID,
+		PublicKeyB64: base64.StdEncoding.EncodeToString(k.PublicKey),
+	}
+}
+
+// MarshalTrustedKeyFile returns compact trusted-key JSON with a trailing newline.
+func MarshalTrustedKeyFile(key TrustedKey) ([]byte, error) {
+	if strings.TrimSpace(key.KeyID) == "" {
+		return nil, errors.New("encode trusted key: key_id is required")
+	}
+	if len(key.PublicKey) != ed25519.PublicKeySize {
+		return nil, errors.New("encode trusted key: invalid Ed25519 public key")
+	}
+	data, err := json.Marshal(key.wire())
+	if err != nil {
+		return nil, fmt.Errorf("encode trusted key: %w", err)
+	}
+	return append(data, '\n'), nil
+}
+
+// ParseTrustedKey parses public-key-only trusted key JSON.
+func ParseTrustedKey(data []byte) (TrustedKey, error) {
+	var wire trustedKeyFile
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&wire); err != nil {
+		return TrustedKey{}, fmt.Errorf("parse trusted key: %w", err)
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return TrustedKey{}, errors.New("parse trusted key: trailing data")
+	}
+	if strings.TrimSpace(wire.KeyID) == "" {
+		return TrustedKey{}, errors.New("parse trusted key: key_id is required")
+	}
+	publicKey, err := base64.StdEncoding.DecodeString(wire.PublicKeyB64)
+	if err != nil {
+		return TrustedKey{}, fmt.Errorf("parse trusted key: invalid public_key_b64: %w", err)
+	}
+	if len(publicKey) != ed25519.PublicKeySize {
+		return TrustedKey{}, fmt.Errorf("parse trusted key: public key is %d bytes, want %d",
+			len(publicKey), ed25519.PublicKeySize)
+	}
+	return TrustedKey{KeyID: wire.KeyID, PublicKey: ed25519.PublicKey(publicKey)}, nil
+}
+
+// LoadTrustedKey reads and parses a trusted-key JSON file.
+func LoadTrustedKey(path string) (TrustedKey, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return TrustedKey{}, fmt.Errorf("read trusted key: %w", err)
+	}
+	return ParseTrustedKey(data)
+}
+
+// ParsePepperB64 parses the verifier's 32-byte HMAC pepper.
+func ParsePepperB64(value string) ([]byte, error) {
+	encoded := strings.TrimSpace(value)
+	if encoded == "" {
+		return nil, errors.New("parse pepper: value is empty")
+	}
+	pepper, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return nil, fmt.Errorf("parse pepper: invalid base64: %w", err)
+	}
+	if len(pepper) != 32 {
+		return nil, fmt.Errorf("parse pepper: decoded to %d bytes, want 32", len(pepper))
+	}
+	return pepper, nil
+}
+
+// WriteSigningKeyFile writes a private seed file atomically with mode 0600.
+func WriteSigningKeyFile(path string, privateKey ed25519.PrivateKey) error {
+	data, err := MarshalSigningKeyFile(privateKey)
+	if err != nil {
+		return err
+	}
+	defer clear(data)
+	return writeFileAtomic(path, data, 0o600)
+}
+
+// WriteTrustedKeyFile writes a public trusted-key JSON file with mode 0644.
+func WriteTrustedKeyFile(path string, key TrustedKey) error {
+	data, err := MarshalTrustedKeyFile(key)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, data, 0o644)
+}
+
+func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create key directory: %w", err)
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return fmt.Errorf("create temp file: %w", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		cleanup()
+		return fmt.Errorf("set file mode: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		cleanup()
+		return fmt.Errorf("write file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return fmt.Errorf("sync file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("close file: %w", err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("rename file: %w", err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		return fmt.Errorf("restrict file permissions: %w", err)
+	}
+	dirHandle, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("open key directory for sync: %w", err)
+	}
+	defer dirHandle.Close()
+	if err := dirHandle.Sync(); err != nil {
+		return fmt.Errorf("sync key directory: %w", err)
+	}
+	return nil
 }
