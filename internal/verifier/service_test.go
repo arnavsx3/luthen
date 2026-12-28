@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -713,5 +714,123 @@ func TestVerifierFailsClosedWhenRegisteredServiceIsUnreachable(t *testing.T) {
 	}
 	if h.sleeper.count() != 2 {
 		t.Fatalf("sleeps = %d, want 2", h.sleeper.count())
+	}
+}
+
+func TestVerifierRejectsInvalidRequests(t *testing.T) {
+	h := newVerifierHarness(t, time.Second, 100*time.Millisecond)
+	cases := []struct {
+		name string
+		body string
+	}{
+		{name: "malformed", body: `{"request_id":`},
+		{name: "unknown field", body: `{"request_id":"` + testRequestID.String() + `","user_id":"` + testUserID.String() + `","tombstone_epoch":1,"services":["profile"]}`},
+		{name: "missing request", body: `{"user_id":"` + testUserID.String() + `","tombstone_epoch":1}`},
+		{name: "missing user", body: `{"request_id":"` + testRequestID.String() + `","tombstone_epoch":1}`},
+		{name: "zero epoch", body: `{"request_id":"` + testRequestID.String() + `","user_id":"` + testUserID.String() + `","tombstone_epoch":0}`},
+		{name: "invalid uuid", body: `{"request_id":"not-a-uuid","user_id":"` + testUserID.String() + `","tombstone_epoch":1}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := h.doRequest(t, tc.body)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400; body = %s", rec.Code, rec.Body.String())
+			}
+			if !strings.Contains(rec.Body.String(), `"invalid_request"`) {
+				t.Fatalf("body = %s", rec.Body.String())
+			}
+			if h.backend.callCount("profile") != 0 {
+				t.Fatal("invalid request queried dependencies")
+			}
+		})
+	}
+}
+
+func TestNewServiceValidatesConfig(t *testing.T) {
+	h := newVerifierHarness(t, time.Second, 100*time.Millisecond)
+	base := Config{
+		ProfileURL: h.urls["profile"],
+		OrdersURL:  h.urls["orders"],
+		SearchURL:  h.urls["search"],
+		KeysURL:    h.urls["keys"],
+		Manifest:   h.manifest,
+		SigningKey: h.key,
+		KeyID:      testKeyID,
+		Pepper:     bytes.Repeat([]byte{0x42}, 32),
+		Wait:       time.Second,
+	}
+	cases := []struct {
+		name   string
+		mutate func(*Config)
+	}{
+		{name: "missing profile url", mutate: func(c *Config) { c.ProfileURL = "" }},
+		{name: "missing orders url", mutate: func(c *Config) { c.OrdersURL = "" }},
+		{name: "missing search url", mutate: func(c *Config) { c.SearchURL = "" }},
+		{name: "missing keys url", mutate: func(c *Config) { c.KeysURL = "" }},
+		{name: "missing manifest", mutate: func(c *Config) { c.Manifest = nil }},
+		{name: "manifest without hash", mutate: func(c *Config) { copy := *h.manifest; copy.Hash = ""; c.Manifest = &copy }},
+		{name: "invalid signing key", mutate: func(c *Config) { c.SigningKey = []byte("short") }},
+		{name: "missing key id", mutate: func(c *Config) { c.KeyID = "" }},
+		{name: "short pepper", mutate: func(c *Config) { c.Pepper = []byte("short") }},
+		{name: "negative wait", mutate: func(c *Config) { c.Wait = -time.Second }},
+		{name: "negative poll", mutate: func(c *Config) { c.PollInterval = -time.Second }},
+		{name: "negative call timeout", mutate: func(c *Config) { c.CallTimeout = -time.Second }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base
+			tc.mutate(&cfg)
+			if _, err := NewService(cfg, nil); err == nil {
+				t.Fatalf("NewService accepted %s", tc.name)
+			}
+		})
+	}
+
+	// Defaults fill zero tuning values.
+	cfg := base
+	cfg.Wait = 0
+	cfg.PollInterval = 0
+	cfg.CallTimeout = 0
+	svc, err := NewService(cfg, nil)
+	if err != nil {
+		t.Fatalf("NewService(defaults): %v", err)
+	}
+	if svc.wait != defaultWait || svc.pollInterval != defaultPollInterval || svc.callTimeout != defaultCallTimeout {
+		t.Fatalf("defaults = wait:%s poll:%s call:%s", svc.wait, svc.pollInterval, svc.callTimeout)
+	}
+}
+
+func TestVerifierHonorsContextCancellation(t *testing.T) {
+	h := newVerifierHarness(t, time.Second, 100*time.Millisecond)
+	h.backend.setSequence("profile",
+		stubReply{body: map[string]any{"service": "profile", "residual_pii": 1, "checked_at": testCheckTime.Format(time.RFC3339Nano)}})
+	// First sleep returns a canceled error to ensure the loop propagates it.
+	canceled := errors.New("canceled")
+	svc, err := NewService(Config{
+		ProfileURL:   h.urls["profile"],
+		OrdersURL:    h.urls["orders"],
+		SearchURL:    h.urls["search"],
+		KeysURL:      h.urls["keys"],
+		Manifest:     h.manifest,
+		SigningKey:   h.key,
+		KeyID:        testKeyID,
+		Pepper:       bytes.Repeat([]byte{0x42}, 32),
+		Wait:         time.Second,
+		PollInterval: 100 * time.Millisecond,
+		CallTimeout:  time.Second,
+		HTTPClient:   h.http,
+		Clock:        h.clock,
+		Sleep: func(context.Context, time.Duration) error {
+			return canceled
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	_, failed, err := svc.verifyAndSign(context.Background(), evidenceRequest{
+		RequestID: testRequestID, UserID: testUserID, TombstoneEpoch: 1,
+	})
+	if !errors.Is(err, canceled) || failed != nil {
+		t.Fatalf("verifyAndSign err=%v failed=%v, want canceled error with no checks", err, failed)
 	}
 }
