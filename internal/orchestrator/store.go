@@ -407,9 +407,11 @@ func (s *Store) ClaimNextStep(ctx context.Context, now time.Time, leaseDuration 
 	return claim, true, nil
 }
 
-// MarkStepDone completes the claimed attempt and completes the request when
-// every step is done, in one transaction.
-func (s *Store) MarkStepDone(ctx context.Context, claim ClaimedStep, now time.Time) (completed bool, err error) {
+// MarkStepDone completes the claimed attempt and, when provided, stores the
+// raw evidence envelope. Both the evidence insert and the completion run in
+// one transaction under attempt fencing. A conflicting evidence row is left
+// untouched so the first stored envelope wins.
+func (s *Store) MarkStepDone(ctx context.Context, claim ClaimedStep, now time.Time, evidence []byte) (completed bool, err error) {
 	tx, err := s.begin(ctx)
 	if err != nil {
 		return false, fmt.Errorf("begin step done: %w", err)
@@ -432,6 +434,16 @@ func (s *Store) MarkStepDone(ctx context.Context, claim ClaimedStep, now time.Ti
 	}
 	if tag.RowsAffected() == 0 {
 		return false, ErrStepClaimLost
+	}
+
+	if len(evidence) > 0 {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO evidence_reports (request_id, envelope)
+			VALUES ($1, $2)
+			ON CONFLICT (request_id) DO NOTHING
+		`, claim.RequestID, evidence); err != nil {
+			return false, fmt.Errorf("store evidence: %w", err)
+		}
 	}
 
 	tag, err = tx.Exec(ctx, `

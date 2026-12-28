@@ -29,6 +29,7 @@ type Config struct {
 	OrdersURL     string
 	SearchURL     string
 	KeysURL       string
+	VerifierURL   string
 	MaxAttempts   int
 	RetryBase     time.Duration
 	RetryMax      time.Duration
@@ -59,8 +60,9 @@ func New(pool *pgxpool.Pool, cfg Config, logger *slog.Logger) (*Orchestrator, er
 	cfg.OrdersURL = strings.TrimRight(strings.TrimSpace(cfg.OrdersURL), "/")
 	cfg.SearchURL = strings.TrimRight(strings.TrimSpace(cfg.SearchURL), "/")
 	cfg.KeysURL = strings.TrimRight(strings.TrimSpace(cfg.KeysURL), "/")
-	if cfg.IdentityURL == "" || cfg.ProfileURL == "" || cfg.OrdersURL == "" || cfg.SearchURL == "" || cfg.KeysURL == "" {
-		return nil, errors.New("orchestrator: IdentityURL, ProfileURL, OrdersURL, SearchURL, and KeysURL are required")
+	cfg.VerifierURL = strings.TrimRight(strings.TrimSpace(cfg.VerifierURL), "/")
+	if cfg.IdentityURL == "" || cfg.ProfileURL == "" || cfg.OrdersURL == "" || cfg.SearchURL == "" || cfg.KeysURL == "" || cfg.VerifierURL == "" {
+		return nil, errors.New("orchestrator: IdentityURL, ProfileURL, OrdersURL, SearchURL, KeysURL, and VerifierURL are required")
 	}
 	if cfg.Clock == nil {
 		cfg.Clock = SystemClock{}
@@ -114,6 +116,10 @@ func New(pool *pgxpool.Pool, cfg Config, logger *slog.Logger) (*Orchestrator, er
 		http:    cfg.HTTPClient,
 		baseURL: cfg.KeysURL,
 	}
+	verifier := &verifierClient{
+		http:    cfg.HTTPClient,
+		baseURL: cfg.VerifierURL,
+	}
 
 	plan := []Step{
 		{Name: "tombstone_identity", Position: 1, Run: identity.Tombstone},
@@ -124,12 +130,14 @@ func New(pool *pgxpool.Pool, cfg Config, logger *slog.Logger) (*Orchestrator, er
 		{Name: "anonymize_orders", Position: 6, Run: orders.Anonymize},
 		{Name: "evict_search", Position: 7, Run: search.Evict},
 		{Name: "revoke_keys", Position: 8, Run: keys.Revoke},
+		{Name: "verify_and_sign", Position: 9, RunEvidence: verifier.Verify},
 	}
 	sort.Slice(plan, func(i, j int) bool { return plan[i].Position < plan[j].Position })
 	steps := make(map[string]Step, len(plan))
 	positions := make(map[int]struct{}, len(plan))
 	for _, step := range plan {
-		if step.Name == "" || step.Position <= 0 || step.Run == nil {
+		if step.Name == "" || step.Position <= 0 ||
+			(step.Run == nil) == (step.RunEvidence == nil) {
 			return nil, fmt.Errorf("orchestrator: invalid step %q", step.Name)
 		}
 		if _, exists := steps[step.Name]; exists {
@@ -230,7 +238,16 @@ func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 		UserID:         claim.UserID,
 		TombstoneEpoch: claim.TombstoneEpoch,
 	}
-	runErr := step.Run(ctx, req)
+	var evidenceBytes []byte
+	var runErr error
+	if step.RunEvidence != nil {
+		evidenceBytes, runErr = step.RunEvidence(ctx, req)
+		if runErr == nil && len(evidenceBytes) == 0 {
+			runErr = &StepError{Retryable: false, Message: "empty evidence response"}
+		}
+	} else {
+		runErr = step.Run(ctx, req)
+	}
 	if runErr != nil {
 		if ctx.Err() != nil {
 			// Leave the lease to expire so a restarted worker resumes the step.
@@ -249,7 +266,7 @@ func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 		return true, err
 	}
 
-	completed, err := w.store.MarkStepDone(ctx, claim, w.clock.Now().UTC())
+	completed, err := w.store.MarkStepDone(ctx, claim, w.clock.Now().UTC(), evidenceBytes)
 	if errors.Is(err, ErrStepClaimLost) {
 		w.logger.Info("step completion skipped; claim was taken over",
 			"request_id", claim.RequestID.String(),

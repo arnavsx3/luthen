@@ -50,6 +50,10 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	verifierURL, err := config.Require("VERIFIER_URL")
+	if err != nil {
+		return err
+	}
 
 	maxAttempts, err := envPositiveInt("ORCH_MAX_ATTEMPTS", 5)
 	if err != nil {
@@ -83,6 +87,7 @@ func run(logger *slog.Logger) error {
 		OrdersURL:     ordersURL,
 		SearchURL:     searchURL,
 		KeysURL:       keysURL,
+		VerifierURL:   verifierURL,
 		MaxAttempts:   maxAttempts,
 		RetryBase:     retryBase,
 		RetryMax:      retryMax,

@@ -63,11 +63,17 @@ type Request struct {
 // StepFunc executes one idempotent orchestration step.
 type StepFunc func(ctx context.Context, req Request) error
 
-// Step describes one ordered step in the saga.
+// EvidenceStepFunc executes an idempotent step that returns raw evidence
+// envelope bytes to store atomically when the step is marked done.
+type EvidenceStepFunc func(ctx context.Context, req Request) ([]byte, error)
+
+// Step describes one ordered step in the saga. Exactly one of Run or
+// RunEvidence must be set.
 type Step struct {
-	Name     string
-	Position int
-	Run      StepFunc
+	Name        string
+	Position    int
+	Run         StepFunc
+	RunEvidence EvidenceStepFunc
 }
 
 // Hooks holds test-only callbacks. Production wiring leaves them nil.

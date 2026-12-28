@@ -12,6 +12,8 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/arnavsx3/luthen/internal/evidence"
 )
 
 const (
@@ -42,6 +44,11 @@ type searchClient struct {
 }
 
 type keysClient struct {
+	http    *http.Client
+	baseURL string
+}
+
+type verifierClient struct {
 	http    *http.Client
 	baseURL string
 }
@@ -125,6 +132,12 @@ type revokeKeysResponse struct {
 	Revoked     bool        `json:"revoked"`
 	LedgerIndex int64       `json:"ledger_index"`
 	LedgerHash  string      `json:"ledger_hash"`
+}
+
+type verifierEvidenceRequest struct {
+	RequestID      pgtype.UUID `json:"request_id"`
+	UserID         pgtype.UUID `json:"user_id"`
+	TombstoneEpoch int64       `json:"tombstone_epoch"`
 }
 
 func (c *identityClient) Tombstone(ctx context.Context, req Request) error {
@@ -292,6 +305,29 @@ func (c *keysClient) Revoke(ctx context.Context, req Request) error {
 	return nil
 }
 
+// Verify asks the verifier to check all registered services and sign the
+// completion evidence. It returns the exact raw envelope bytes from the
+// verifier response after structural validation.
+func (c *verifierClient) Verify(ctx context.Context, req Request) ([]byte, error) {
+	epoch, err := requestTombstoneEpoch(req)
+	if err != nil {
+		return nil, err
+	}
+	data, err := callServiceBytes(ctx, c.http, "verifier", http.MethodPost,
+		c.baseURL+"/internal/v1/evidence", verifierEvidenceRequest{
+			RequestID:      req.RequestID,
+			UserID:         req.UserID,
+			TombstoneEpoch: epoch,
+		})
+	if err != nil {
+		return nil, err
+	}
+	if _, err := evidence.ValidateEnvelope(data); err != nil {
+		return nil, &StepError{Retryable: false, Message: "verifier: invalid evidence response"}
+	}
+	return data, nil
+}
+
 func requestTombstoneEpoch(req Request) (int64, error) {
 	if req.TombstoneEpoch == nil || *req.TombstoneEpoch <= 0 {
 		return 0, &StepError{Retryable: false, Message: "missing tombstone epoch"}
@@ -309,17 +345,32 @@ type serviceErrorEnvelope struct {
 // retryable or terminal. Stored messages contain only a stable code/status and
 // never raw response bodies.
 func callService(ctx context.Context, client *http.Client, service, method, rawURL string, body, dst any) error {
+	data, err := callServiceBytes(ctx, client, service, method, rawURL, body)
+	if err != nil {
+		return err
+	}
+	if dst != nil {
+		if err := json.Unmarshal(data, dst); err != nil {
+			return &StepError{Retryable: false, Message: service + ": invalid response"}
+		}
+	}
+	return nil
+}
+
+// callServiceBytes performs one service call and returns the exact response
+// bytes while sharing callService's error classification.
+func callServiceBytes(ctx context.Context, client *http.Client, service, method, rawURL string, body any) ([]byte, error) {
 	var reader io.Reader
 	if body != nil {
 		encoded, err := json.Marshal(body)
 		if err != nil {
-			return &StepError{Retryable: false, Message: service + ": encode request"}
+			return nil, &StepError{Retryable: false, Message: service + ": encode request"}
 		}
 		reader = bytes.NewReader(encoded)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, rawURL, reader)
 	if err != nil {
-		return &StepError{Retryable: false, Message: service + ": build request"}
+		return nil, &StepError{Retryable: false, Message: service + ": build request"}
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -332,7 +383,7 @@ func callService(ctx context.Context, client *http.Client, service, method, rawU
 		if errors.As(err, &urlErr) && urlErr.Err != nil {
 			cause = urlErr.Err.Error()
 		}
-		return &StepError{
+		return nil, &StepError{
 			Retryable: true,
 			Message:   sanitizeErrorMessage(service + ": " + cause),
 		}
@@ -341,10 +392,10 @@ func callService(ctx context.Context, client *http.Client, service, method, rawU
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxServiceResponseBytes+1))
 	if err != nil {
-		return &StepError{Retryable: true, Message: service + ": read response failed"}
+		return nil, &StepError{Retryable: true, Message: service + ": read response failed"}
 	}
 	if len(data) > maxServiceResponseBytes {
-		return &StepError{Retryable: false, Message: service + ": response too large"}
+		return nil, &StepError{Retryable: false, Message: service + ": response too large"}
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -362,18 +413,12 @@ func callService(ctx context.Context, client *http.Client, service, method, rawU
 		if code != "" {
 			detail = code + " (" + detail + ")"
 		}
-		return &StepError{
+		return nil, &StepError{
 			Retryable: retryable,
 			Message:   sanitizeErrorMessage(service + ": " + detail),
 		}
 	}
-
-	if dst != nil {
-		if err := json.Unmarshal(data, dst); err != nil {
-			return &StepError{Retryable: false, Message: service + ": invalid response"}
-		}
-	}
-	return nil
+	return data, nil
 }
 
 func sanitizeErrorCode(value string) string {
