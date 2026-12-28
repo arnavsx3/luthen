@@ -28,8 +28,8 @@ Usage:
 Commands:
   request   start a deletion request
   status    show a deletion request
-  report    fetch a signed evidence report (not implemented until M6)
-  verify    verify a report offline (not implemented until M6)
+  report    fetch a signed evidence report
+  verify    verify a report offline
   backup    create or restore an encrypted demo backup
 `
 
@@ -51,6 +51,10 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runRequest(args[1:], stdout, stderr)
 	case "status":
 		return runStatus(args[1:], stdout)
+	case "report":
+		return runReport(args[1:], stdout, stderr)
+	case "verify":
+		return runVerify(args[1:], stdout, stderr)
 	case "backup":
 		return runBackup(args[1:], stdout, stderr)
 	default:
