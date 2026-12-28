@@ -8,8 +8,11 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestDefaultLimitations(t *testing.T) {
@@ -436,5 +439,262 @@ func TestValidateEnvelopeAcceptsSignedValidPayload(t *testing.T) {
 	if _, err := ValidateEnvelope([]byte(`{"payload_b64":"e30=","signature_b64":"` +
 		base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize)) + `","key_id":"k"}`)); err == nil {
 		t.Fatal("ValidateEnvelope accepted empty JSON object payload")
+	}
+}
+
+func TestManifestExactBytesHashAndVerification(t *testing.T) {
+	path := filepath.Join("..", "..", "config", "policy-manifest.json")
+	fileBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read manifest fixture: %v", err)
+	}
+	manifest, err := LoadManifestFile(path)
+	if err != nil {
+		t.Fatalf("LoadManifestFile: %v", err)
+	}
+	sum := sha256.Sum256(fileBytes)
+	wantHash := "sha256:" + hex.EncodeToString(sum[:])
+	if manifest.Hash != wantHash {
+		t.Fatalf("manifest hash = %q, want %q", manifest.Hash, wantHash)
+	}
+	if manifest.SchemaVersion != 1 || manifest.KeyPolicy != "revoke_by_user" {
+		t.Fatalf("manifest = %+v", manifest)
+	}
+	if got := strings.Join(manifest.RegisteredServices, ","); got != "orders,profile,search" {
+		t.Fatalf("registered_services = %q", got)
+	}
+	if manifest.Policies["orders"] != "anonymize_retain" ||
+		manifest.Policies["profile"] != "delete" ||
+		manifest.Policies["search"] != "evict" {
+		t.Fatalf("policies = %v", manifest.Policies)
+	}
+
+	// Changing even trailing whitespace changes the exact-byte hash.
+	altBytes := append(append([]byte(nil), fileBytes...), '\n')
+	altManifest, err := ParseManifest(altBytes)
+	if err != nil {
+		t.Fatalf("ParseManifest(alt): %v", err)
+	}
+	if altManifest.Hash == manifest.Hash {
+		t.Fatal("manifest hash did not change when exact bytes changed")
+	}
+
+	publicKey, privateKey := testSigningKey(t)
+	trusted := testTrustedKey(publicKey, "verifier-dev-1")
+	payload := testPayload()
+	payload.PolicyManifestHash = manifest.Hash
+	_, raw := signedEnvelope(t, payload, trusted.KeyID, privateKey)
+
+	if _, _, err := VerifyEnvelope(raw, trusted, manifest); err != nil {
+		t.Fatalf("VerifyEnvelope with matching manifest: %v", err)
+	}
+	if _, _, err := VerifyEnvelope(raw, trusted, altManifest); err == nil {
+		t.Fatal("VerifyEnvelope accepted manifest hash mismatch")
+	}
+
+	serviceMismatch := *manifest
+	serviceMismatch.RegisteredServices = []string{"orders", "profile"}
+	if _, _, err := VerifyEnvelope(raw, trusted, &serviceMismatch); err == nil {
+		t.Fatal("VerifyEnvelope accepted manifest service list mismatch")
+	}
+
+	// A partial payload that omits a registered service must fail validation
+	// against the full manifest even though its signature is valid.
+	partial := testPayload()
+	partial.PolicyManifestHash = manifest.Hash
+	partial.RegisteredServices = []string{"orders", "profile"}
+	partial.Services = partial.Services[:2]
+	partialBytes, err := MarshalPayload(partial)
+	if err != nil {
+		t.Fatalf("MarshalPayload(partial): %v", err)
+	}
+	_, partialRaw, err := SignPayload(partialBytes, trusted.KeyID, privateKey)
+	if err != nil {
+		t.Fatalf("SignPayload(partial): %v", err)
+	}
+	if _, _, err := VerifyEnvelope(partialRaw, trusted, manifest); err == nil {
+		t.Fatal("VerifyEnvelope accepted partial payload against full manifest")
+	}
+}
+
+func TestVerifyEnvelopeRejectsUnknownPayloadFieldsAndTrailingData(t *testing.T) {
+	publicKey, privateKey := testSigningKey(t)
+	trusted := testTrustedKey(publicKey, "verifier-dev-1")
+	payloadBytes, err := MarshalPayload(testPayload())
+	if err != nil {
+		t.Fatalf("MarshalPayload: %v", err)
+	}
+	withExtra := bytes.Replace(payloadBytes, []byte(`{"schema_version":1`),
+		[]byte(`{"schema_version":1,"extra":true`), 1)
+	if bytes.Equal(withExtra, payloadBytes) {
+		t.Fatal("payload replacement did not apply")
+	}
+	trailing := append(append([]byte(nil), payloadBytes...), []byte(`{}`)...)
+
+	for name, rawPayload := range map[string][]byte{
+		"unknown field": withExtra,
+		"trailing data": trailing,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, raw, err := SignPayload(rawPayload, trusted.KeyID, privateKey)
+			if err != nil {
+				t.Fatalf("SignPayload: %v", err)
+			}
+			if _, _, err := VerifyEnvelope(raw, trusted, nil); err == nil {
+				t.Fatalf("VerifyEnvelope accepted payload with %s", name)
+			}
+		})
+	}
+}
+
+func TestParseManifestRejectsInvalidManifests(t *testing.T) {
+	base := `{
+  "schema_version": 1,
+  "registered_services": ["orders", "profile", "search"],
+  "policies": {
+    "orders": "anonymize_retain",
+    "profile": "delete",
+    "search": "evict"
+  },
+  "key_policy": "revoke_by_user"
+}
+`
+	if _, err := ParseManifest([]byte(base)); err != nil {
+		t.Fatalf("ParseManifest(base): %v", err)
+	}
+	cases := []struct {
+		name string
+		body string
+	}{
+		{name: "unknown field", body: strings.Replace(base, `"key_policy"`, `"extra": 1, "key_policy"`, 1)},
+		{name: "trailing data", body: base + `{}`},
+		{name: "schema version", body: strings.Replace(base, `"schema_version": 1`, `"schema_version": 2`, 1)},
+		{name: "empty services", body: `{"schema_version":1,"registered_services":[],"policies":{},"key_policy":"revoke_by_user"}`},
+		{name: "unsorted services", body: strings.Replace(base, `["orders", "profile", "search"]`, `["profile", "orders", "search"]`, 1)},
+		{name: "unsupported service", body: strings.Replace(base, `"search"`, `"analytics"`, 1)},
+		{name: "missing policy", body: strings.Replace(base, `    "orders": "anonymize_retain",
+`, ``, 1)},
+		{name: "unregistered policy", body: strings.Replace(base, `    "search": "evict"`, `    "search": "evict",
+    "analytics": "delete"`, 1)},
+		{name: "blank policy", body: strings.Replace(base, `"delete"`, `""`, 1)},
+		{name: "bad key policy", body: strings.Replace(base, `"revoke_by_user"`, `"retain"`, 1)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ParseManifest([]byte(tc.body)); err == nil {
+				t.Fatalf("ParseManifest accepted case %q", tc.name)
+			}
+		})
+	}
+}
+
+func TestTrustedKeyAndSigningKeyFiles(t *testing.T) {
+	dir := t.TempDir()
+	publicKey, privateKey := testSigningKey(t)
+
+	signingPath := filepath.Join(dir, "keys", "verifier-signing-key")
+	if err := WriteSigningKeyFile(signingPath, privateKey); err != nil {
+		t.Fatalf("WriteSigningKeyFile: %v", err)
+	}
+	info, err := os.Stat(signingPath)
+	if err != nil {
+		t.Fatalf("stat signing key: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("signing key mode = %o, want 600", info.Mode().Perm())
+	}
+	fileBytes, err := os.ReadFile(signingPath)
+	if err != nil {
+		t.Fatalf("read signing key: %v", err)
+	}
+	if strings.Contains(string(fileBytes), string(privateKey)) {
+		t.Fatal("signing key file contains raw private key bytes")
+	}
+	decodedSeed, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(fileBytes)))
+	if err != nil || !bytes.Equal(decodedSeed, privateKey.Seed()) {
+		t.Fatalf("signing key file is not the base64 seed: err=%v", err)
+	}
+	loaded, err := LoadSigningKey(signingPath)
+	if err != nil {
+		t.Fatalf("LoadSigningKey: %v", err)
+	}
+	if !bytes.Equal(loaded, privateKey) {
+		t.Fatal("loaded signing key differs from generated key")
+	}
+
+	trusted := TrustedKey{KeyID: "verifier-dev-1", PublicKey: publicKey}
+	trustedPath := filepath.Join(dir, "verifier.pub.json")
+	if err := WriteTrustedKeyFile(trustedPath, trusted); err != nil {
+		t.Fatalf("WriteTrustedKeyFile: %v", err)
+	}
+	trustedInfo, err := os.Stat(trustedPath)
+	if err != nil {
+		t.Fatalf("stat trusted key: %v", err)
+	}
+	if trustedInfo.Mode().Perm() != 0o644 {
+		t.Fatalf("trusted key mode = %o, want 644", trustedInfo.Mode().Perm())
+	}
+	trustedBytes, _ := os.ReadFile(trustedPath)
+	if strings.Contains(string(trustedBytes), base64.StdEncoding.EncodeToString(privateKey.Seed())) {
+		t.Fatal("trusted key file leaked signing seed")
+	}
+	var wire map[string]string
+	if err := json.Unmarshal(trustedBytes, &wire); err != nil {
+		t.Fatalf("decode trusted key JSON: %v", err)
+	}
+	if len(wire) != 2 || wire["key_id"] != "verifier-dev-1" || wire["public_key_b64"] == "" {
+		t.Fatalf("trusted key wire = %v", wire)
+	}
+	loadedTrusted, err := LoadTrustedKey(trustedPath)
+	if err != nil {
+		t.Fatalf("LoadTrustedKey: %v", err)
+	}
+	if loadedTrusted.KeyID != trusted.KeyID || !bytes.Equal(loadedTrusted.PublicKey, trusted.PublicKey) {
+		t.Fatal("loaded trusted key differs from written key")
+	}
+
+	invalidTrusted := []string{
+		`not json`,
+		`{"key_id":"k","public_key_b64":"` + base64.StdEncoding.EncodeToString(publicKey) + `"} {}`,
+		`{"key_id":"","public_key_b64":"` + base64.StdEncoding.EncodeToString(publicKey) + `"}`,
+		`{"key_id":"k","public_key_b64":"***"}`,
+		`{"key_id":"k","public_key_b64":"` + base64.StdEncoding.EncodeToString(publicKey[:16]) + `"}`,
+		`{"key_id":"k","public_key_b64":"` + base64.StdEncoding.EncodeToString(publicKey) + `","secret":"x"}`,
+	}
+	for i, raw := range invalidTrusted {
+		if _, err := ParseTrustedKey([]byte(raw)); err == nil {
+			t.Errorf("invalid trusted key case %d accepted", i)
+		}
+	}
+
+	invalidSigning := []string{"", "not base64", base64.StdEncoding.EncodeToString(make([]byte, 31)), base64.StdEncoding.EncodeToString(make([]byte, 33))}
+	for i, raw := range invalidSigning {
+		if _, err := ParseSigningKey([]byte(raw)); err == nil {
+			t.Errorf("invalid signing key case %d accepted", i)
+		}
+	}
+}
+
+func TestParsePepperB64(t *testing.T) {
+	want := bytes.Repeat([]byte{0x7f}, 32)
+	encoded := base64.StdEncoding.EncodeToString(want)
+	got, err := ParsePepperB64(" " + encoded + "\n")
+	if err != nil {
+		t.Fatalf("ParsePepperB64: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatal("parsed pepper differs")
+	}
+	for _, invalid := range []string{"", "not base64", base64.StdEncoding.EncodeToString(make([]byte, 31)), base64.StdEncoding.EncodeToString(make([]byte, 33))} {
+		if _, err := ParsePepperB64(invalid); err == nil {
+			t.Errorf("ParsePepperB64 accepted %q", invalid)
+		}
+	}
+}
+
+func TestFormatTimeUsesUTCRFC3339Nano(t *testing.T) {
+	ts := time.Date(2026, 12, 21, 21, 30, 0, 123000000, time.FixedZone("IST", 5*3600+1800))
+	if got := FormatTime(ts); got != "2026-12-21T16:00:00.123Z" {
+		t.Fatalf("FormatTime = %q", got)
 	}
 }
