@@ -149,7 +149,8 @@ if [ "$(keys_sql "SELECT count(*) FROM user_keys WHERE user_id = '${USER_ID}'")"
   fail "expected one live key row before deletion"
 fi
 
-# 2. Run a full deletion request; step 8 (revoke_keys) records the ledger entry.
+# 2. Run a full deletion request; step 8 (revoke_keys) records the ledger entry
+# and step 9 (verify_and_sign) checks and signs the result.
 http_call "$ORCHESTRATOR_URL" POST "/v1/deletion-requests" \
   "{\"user_id\":\"${USER_ID}\"}" "Idempotency-Key: ${KEY}"
 expect_status 202 "create deletion request"
@@ -170,9 +171,11 @@ done
 expect_status 200 "completed deletion request"
 expect_json '.status == "completed" and .last_error == null and .completed_at != null' \
   "completed request fields"
-expect_json '(.steps | length) == 8 and .steps[7].name == "revoke_keys" and
+expect_json '(.steps | length) == 9 and .steps[7].name == "revoke_keys" and
   .steps[7].position == 8 and .steps[7].status == "done" and
-  ([.steps[].status] | all(. == "done"))' "eight completed steps"
+  .steps[8].name == "verify_and_sign" and .steps[8].position == 9 and
+  .steps[8].status == "done" and ([.steps[].status] | all(. == "done"))' \
+  "nine completed steps"
 
 if [ "$(keys_sql "SELECT count(*) FROM user_keys WHERE user_id = '${USER_ID}'")" != "0" ]; then
   fail "live key rows survived revocation"

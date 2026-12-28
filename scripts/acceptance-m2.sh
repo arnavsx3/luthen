@@ -161,9 +161,9 @@ while true; do
 done
 
 expect_status 200 "completed request status"
-expect_json '.status == "completed" and .tombstone_epoch == 1 and .last_error == null and .completed_at != null and .evidence_available == false' \
+expect_json '.status == "completed" and .tombstone_epoch == 1 and .last_error == null and .completed_at != null and .evidence_available == true' \
   "completed request fields"
-expect_json '.steps | length == 8' "registered step count"
+expect_json '.steps | length == 9' "registered step count"
 expect_json '[.steps[] | {name, position, status}] == [
   {"name":"tombstone_identity","position":1,"status":"done"},
   {"name":"fence_profile","position":2,"status":"done"},
@@ -172,13 +172,15 @@ expect_json '[.steps[] | {name, position, status}] == [
   {"name":"delete_profile","position":5,"status":"done"},
   {"name":"anonymize_orders","position":6,"status":"done"},
   {"name":"evict_search","position":7,"status":"done"},
-  {"name":"revoke_keys","position":8,"status":"done"}
+  {"name":"revoke_keys","position":8,"status":"done"},
+  {"name":"verify_and_sign","position":9,"status":"done"}
 ]' "registered step order and status"
 
-# Evidence endpoints exist; evidence stays empty until M6.
+# Evidence is available and returned as a signed envelope.
 http_call "$ORCHESTRATOR_URL" GET "/v1/deletion-requests/${REQUEST_ID}/evidence"
-expect_status 409 "evidence before M6"
-expect_json '.error.code == "evidence_not_ready"' "evidence_not_ready code"
+expect_status 200 "evidence report"
+expect_json '.payload_b64 != null and .signature_b64 != null and .key_id != null' \
+  "evidence envelope fields"
 
 # A duplicate key still resolves to the same completed request.
 http_call "$ORCHESTRATOR_URL" POST "/v1/deletion-requests" \
@@ -217,7 +219,8 @@ if ! grep -q '^status completed$' "$STATUS_OUT" ||
    ! grep -q 'fence_search done' "$STATUS_OUT" ||
    ! grep -q 'delete_profile done' "$STATUS_OUT" ||
    ! grep -q 'evict_search done' "$STATUS_OUT" ||
-   ! grep -q 'revoke_keys done' "$STATUS_OUT"; then
+   ! grep -q 'revoke_keys done' "$STATUS_OUT" ||
+   ! grep -q 'verify_and_sign done' "$STATUS_OUT"; then
   cat "$STATUS_OUT" >&2
   fail "CLI status did not render completed steps"
 fi
