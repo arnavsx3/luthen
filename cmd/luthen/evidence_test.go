@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -222,5 +224,224 @@ func TestCLIReportErrors(t *testing.T) {
 				t.Fatalf("report error wrote stdout: %q", stdout.String())
 			}
 		})
+	}
+}
+
+func TestCLIVerifyValidReportOffline(t *testing.T) {
+	manifest, manifestPath := testManifest(t)
+	publicKey, privateKey := testEvidenceKey(t)
+	raw := testSignedEvidence(t, manifest, privateKey)
+	reportPath := filepath.Join(t.TempDir(), "report.json")
+	if err := os.WriteFile(reportPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	trustedPath := writeTrustedKeyFile(t, testEvidenceKeyID, publicKey)
+
+	var stdout, stderr bytes.Buffer
+	if err := run([]string{"verify", "--report", reportPath, "--trusted-key", trustedPath,
+		"--manifest", manifestPath}, &stdout, &stderr); err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+	out := stdout.String()
+	for _, want := range []string{
+		"report valid",
+		"signature verified",
+		"key_id " + testEvidenceKeyID,
+		"request_id " + testEvidenceRequestID,
+		"tombstone_epoch 1",
+		"policy_manifest_hash " + manifest.Hash,
+		"registered_services orders,profile,search",
+		"orders residual_pii=0 retained_records=3 broken_references=0",
+		"profile residual_pii=0",
+		"search residual_pii=0 outbox_pending=0 index_lag_ms=0",
+		"key_revocation revoked=true",
+		"limitations:",
+		"registered services only",
+		"point-in-time observation",
+		"scoped key revocation, not true crypto-shredding",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("verify output missing %q:\n%s", want, out)
+		}
+	}
+	for _, forbidden := range []string{
+		testEvidenceUserID,
+		"synthetic.user@example.test",
+		"Synthetic User",
+		"pepper",
+	} {
+		if strings.Contains(out, forbidden) {
+			t.Fatalf("verify output contains forbidden value %q:\n%s", forbidden, out)
+		}
+	}
+
+	// Manifest is optional for offline verification, and verification does not
+	// contact the orchestrator or verifier.
+	stdout.Reset()
+	if err := run([]string{"verify", "--report", reportPath, "--trusted-key", trustedPath},
+		&stdout, &stderr); err != nil {
+		t.Fatalf("verify without manifest: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "report valid") {
+		t.Fatalf("verify without manifest output = %q", stdout.String())
+	}
+}
+
+func TestCLIVerifyRejectsTamperingKeyMismatchAndManifestMismatch(t *testing.T) {
+	manifest, manifestPath := testManifest(t)
+	publicKey, privateKey := testEvidenceKey(t)
+	raw := testSignedEvidence(t, manifest, privateKey)
+	envelope, decodedPayload, signature, err := evidence.DecodeEnvelope(raw)
+	if err != nil {
+		t.Fatalf("DecodeEnvelope: %v", err)
+	}
+	encodeEnvelope := func(env evidence.Envelope) []byte {
+		t.Helper()
+		data, err := json.Marshal(env)
+		if err != nil {
+			t.Fatalf("marshal envelope: %v", err)
+		}
+		return data
+	}
+	withPayload := func(payloadBytes []byte) []byte {
+		env := envelope
+		env.PayloadB64 = base64.StdEncoding.EncodeToString(payloadBytes)
+		return encodeEnvelope(env)
+	}
+
+	modifiedPayload := bytes.Replace(decodedPayload, []byte(`"tombstone_epoch":1`), []byte(`"tombstone_epoch":2`), 1)
+	if bytes.Equal(modifiedPayload, decodedPayload) {
+		t.Fatal("failed to modify payload bytes")
+	}
+
+	badSignature := append([]byte(nil), signature...)
+	badSignature[0] ^= 0xff
+
+	tamperedKeyID := envelope
+	tamperedKeyID.KeyID = "other-verifier"
+
+	malformedEnvelope, err := json.Marshal(evidence.Envelope{
+		PayloadB64:   base64.StdEncoding.EncodeToString([]byte(`{"not":"a payload"}`)),
+		SignatureB64: envelope.SignatureB64,
+		KeyID:        testEvidenceKeyID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	otherPublic, _ := testEvidenceKey(t)
+	otherPublic[0] ^= 0xff
+	otherTrustedPath := writeTrustedKeyFile(t, testEvidenceKeyID, otherPublic)
+	trustedPath := writeTrustedKeyFile(t, testEvidenceKeyID, publicKey)
+
+	manifestBytes, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	modifiedManifestPath := filepath.Join(t.TempDir(), "manifest.json")
+	if err := os.WriteFile(modifiedManifestPath, append(manifestBytes, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name        string
+		raw         []byte
+		trustedPath string
+		manifest    string
+		wantSubstr  string
+	}{
+		{
+			name:        "tampered payload",
+			raw:         withPayload(modifiedPayload),
+			trustedPath: trustedPath,
+			manifest:    manifestPath,
+			wantSubstr:  "signature verification failed",
+		},
+		{
+			name: "tampered signature",
+			raw: encodeEnvelope(evidence.Envelope{
+				PayloadB64:   envelope.PayloadB64,
+				SignatureB64: base64.StdEncoding.EncodeToString(badSignature),
+				KeyID:        envelope.KeyID,
+			}),
+			trustedPath: trustedPath,
+			manifest:    manifestPath,
+			wantSubstr:  "signature verification failed",
+		},
+		{
+			name:        "tampered key_id",
+			raw:         encodeEnvelope(tamperedKeyID),
+			trustedPath: trustedPath,
+			manifest:    manifestPath,
+			wantSubstr:  "does not match trusted key",
+		},
+		{
+			name:        "malformed payload verified before parsing",
+			raw:         malformedEnvelope,
+			trustedPath: trustedPath,
+			manifest:    manifestPath,
+			wantSubstr:  "signature verification failed",
+		},
+		{
+			name:        "wrong trusted key",
+			raw:         raw,
+			trustedPath: otherTrustedPath,
+			manifest:    manifestPath,
+			wantSubstr:  "signature verification failed",
+		},
+		{
+			name:        "manifest bytes mismatch",
+			raw:         raw,
+			trustedPath: trustedPath,
+			manifest:    modifiedManifestPath,
+			wantSubstr:  "manifest hash mismatch",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reportPath := filepath.Join(t.TempDir(), "report.json")
+			if err := os.WriteFile(reportPath, tc.raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var stdout, stderr bytes.Buffer
+			err := run([]string{"verify", "--report", reportPath, "--trusted-key", tc.trustedPath,
+				"--manifest", tc.manifest}, &stdout, &stderr)
+			if err == nil || !strings.Contains(err.Error(), tc.wantSubstr) {
+				t.Fatalf("verify error = %v, want substring %q", err, tc.wantSubstr)
+			}
+			if stdout.Len() != 0 {
+				t.Fatalf("failed verify wrote stdout: %q", stdout.String())
+			}
+		})
+	}
+}
+
+func TestCLIVerifyRejectsInvalidInput(t *testing.T) {
+	manifest, _ := testManifest(t)
+	publicKey, privateKey := testEvidenceKey(t)
+	raw := testSignedEvidence(t, manifest, privateKey)
+	reportPath := filepath.Join(t.TempDir(), "report.json")
+	if err := os.WriteFile(reportPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	trustedPath := writeTrustedKeyFile(t, testEvidenceKeyID, publicKey)
+
+	cases := [][]string{
+		{"verify"},
+		{"verify", "--report", reportPath},
+		{"verify", "--trusted-key", trustedPath},
+		{"verify", "--report", filepath.Join(t.TempDir(), "missing.json"), "--trusted-key", trustedPath},
+		{"verify", "--report", reportPath, "--trusted-key", filepath.Join(t.TempDir(), "missing.json")},
+		{"verify", "--report", reportPath, "--trusted-key", trustedPath, "--manifest", filepath.Join(t.TempDir(), "missing.json")},
+		{"verify", "--report", reportPath, "--trusted-key", trustedPath, "extra"},
+	}
+	for _, args := range cases {
+		var stdout, stderr bytes.Buffer
+		if err := run(args, &stdout, &stderr); err == nil {
+			t.Fatalf("run(%v) succeeded, want error", args)
+		}
+		if stdout.Len() != 0 {
+			t.Fatalf("run(%v) failed but wrote stdout: %q", args, stdout.String())
+		}
 	}
 }
