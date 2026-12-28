@@ -5,7 +5,9 @@ import (
 	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -207,5 +209,232 @@ func TestEnvelopeFieldOrderAndSignVerify(t *testing.T) {
 		verifiedPayload.SubjectRef != payload.SubjectRef ||
 		verifiedPayload.TombstoneEpoch != payload.TombstoneEpoch {
 		t.Fatalf("verified payload = %+v", verifiedPayload)
+	}
+}
+
+func TestVerifyEnvelopeSignsExactBytesNotRemarshaledJSON(t *testing.T) {
+	publicKey, privateKey := testSigningKey(t)
+	trusted := testTrustedKey(publicKey, "test-key")
+	payload := testPayload()
+	payload.VerifierKeyID = trusted.KeyID
+
+	compact, err := MarshalPayload(payload)
+	if err != nil {
+		t.Fatalf("MarshalPayload: %v", err)
+	}
+	var pretty bytes.Buffer
+	if err := json.Indent(&pretty, compact, "", "  "); err != nil {
+		t.Fatalf("json.Indent: %v", err)
+	}
+	prettyBytes := pretty.Bytes()
+	if bytes.Equal(prettyBytes, compact) {
+		t.Fatal("indented payload unexpectedly equals compact payload")
+	}
+
+	// Signing non-compact bytes still verifies because verification checks the
+	// exact decoded payload_b64 bytes rather than re-marshaling a struct.
+	_, prettyRaw, err := SignPayload(prettyBytes, trusted.KeyID, privateKey)
+	if err != nil {
+		t.Fatalf("SignPayload(pretty): %v", err)
+	}
+	if _, _, err := VerifyEnvelope(prettyRaw, trusted, nil); err != nil {
+		t.Fatalf("VerifyEnvelope rejected exact non-compact signed bytes: %v", err)
+	}
+
+	// A signature over compact bytes must not verify when the payload bytes
+	// are changed to an equivalent-but-different serialization.
+	signature := ed25519.Sign(privateKey, compact)
+	tampered := Envelope{
+		PayloadB64:   base64.StdEncoding.EncodeToString(prettyBytes),
+		SignatureB64: base64.StdEncoding.EncodeToString(signature),
+		KeyID:        trusted.KeyID,
+	}
+	tamperedRaw, err := json.Marshal(tampered)
+	if err != nil {
+		t.Fatalf("marshal tampered envelope: %v", err)
+	}
+	if _, _, err := VerifyEnvelope(tamperedRaw, trusted, nil); err == nil {
+		t.Fatal("VerifyEnvelope accepted signature over different payload bytes")
+	}
+}
+
+func TestVerifyEnvelopeRejectsTamperingAndSemanticFailures(t *testing.T) {
+	publicKey, privateKey := testSigningKey(t)
+	trusted := testTrustedKey(publicKey, "verifier-dev-1")
+	_, raw := signedEnvelope(t, testPayload(), trusted.KeyID, privateKey)
+	validEnvelope, _, _, err := DecodeEnvelope(raw)
+	if err != nil {
+		t.Fatalf("DecodeEnvelope(valid): %v", err)
+	}
+
+	t.Run("tampered payload bytes", func(t *testing.T) {
+		envelope, payloadBytes, signature, err := DecodeEnvelope(raw)
+		if err != nil {
+			t.Fatalf("DecodeEnvelope: %v", err)
+		}
+		tamperedPayload := bytes.Replace(payloadBytes, []byte(`"tombstone_epoch":1`), []byte(`"tombstone_epoch":2`), 1)
+		if bytes.Equal(tamperedPayload, payloadBytes) {
+			t.Fatal("payload replacement did not change bytes")
+		}
+		tampered := Envelope{
+			PayloadB64:   base64.StdEncoding.EncodeToString(tamperedPayload),
+			SignatureB64: envelope.SignatureB64,
+			KeyID:        envelope.KeyID,
+		}
+		tamperedRaw, _ := json.Marshal(tampered)
+		if _, _, err := VerifyEnvelope(tamperedRaw, trusted, nil); err == nil {
+			t.Fatal("accepted tampered payload")
+		}
+		if len(signature) != ed25519.SignatureSize {
+			t.Fatalf("unexpected signature length %d", len(signature))
+		}
+	})
+
+	t.Run("tampered signature", func(t *testing.T) {
+		envelope, _, signature, err := DecodeEnvelope(raw)
+		if err != nil {
+			t.Fatalf("DecodeEnvelope: %v", err)
+		}
+		signature[0] ^= 0xff
+		envelope.SignatureB64 = base64.StdEncoding.EncodeToString(signature)
+		tamperedRaw, _ := json.Marshal(envelope)
+		if _, _, err := VerifyEnvelope(tamperedRaw, trusted, nil); err == nil {
+			t.Fatal("accepted tampered signature")
+		}
+	})
+
+	t.Run("key id mismatch with trusted key", func(t *testing.T) {
+		envelope, _, _, err := DecodeEnvelope(raw)
+		if err != nil {
+			t.Fatalf("DecodeEnvelope: %v", err)
+		}
+		envelope.KeyID = "other-key"
+		tamperedRaw, _ := json.Marshal(envelope)
+		if _, _, err := VerifyEnvelope(tamperedRaw, trusted, nil); err == nil {
+			t.Fatal("accepted envelope with mismatched key_id")
+		}
+	})
+
+	t.Run("wrong trusted public key", func(t *testing.T) {
+		otherPublic, _ := testSigningKey(t)
+		otherPublic[0] ^= 0xff
+		_, _, err := VerifyEnvelope(raw, testTrustedKey(otherPublic, trusted.KeyID), nil)
+		if err == nil {
+			t.Fatal("accepted envelope with wrong trusted public key")
+		}
+	})
+
+	t.Run("envelope invalid encoding", func(t *testing.T) {
+		cases := []string{
+			``,
+			`not json`,
+			`{"payload_b64":"` + validEnvelope.PayloadB64 + `","signature_b64":"` + validEnvelope.SignatureB64 + `","key_id":"verifier-dev-1","extra":true}`,
+			`{"payload_b64":"` + validEnvelope.PayloadB64 + `","signature_b64":"` + validEnvelope.SignatureB64 + `","key_id":"verifier-dev-1"}{}`,
+			`{"payload_b64":"***","signature_b64":"` + validEnvelope.SignatureB64 + `","key_id":"verifier-dev-1"}`,
+			`{"payload_b64":"` + validEnvelope.PayloadB64 + `","signature_b64":"` + base64.StdEncoding.EncodeToString([]byte("short")) + `","key_id":"verifier-dev-1"}`,
+			`{"payload_b64":"` + validEnvelope.PayloadB64 + `","signature_b64":"` + validEnvelope.SignatureB64 + `","key_id":""}`,
+		}
+		for i, rawCase := range cases {
+			if _, _, _, err := DecodeEnvelope([]byte(rawCase)); err == nil {
+				t.Errorf("case %d: DecodeEnvelope accepted malformed envelope", i)
+			}
+		}
+	})
+
+	semanticCases := []struct {
+		name   string
+		mutate func(*Payload)
+	}{
+		{name: "schema version", mutate: func(p *Payload) { p.SchemaVersion = 2 }},
+		{name: "empty request id", mutate: func(p *Payload) { p.RequestID = "" }},
+		{name: "subject ref", mutate: func(p *Payload) { p.SubjectRef = "user:123" }},
+		{name: "tombstone epoch", mutate: func(p *Payload) { p.TombstoneEpoch = 0 }},
+		{name: "verified at", mutate: func(p *Payload) { p.VerifiedAt = "yesterday" }},
+		{name: "verifier key id", mutate: func(p *Payload) { p.VerifierKeyID = "someone-else" }},
+		{name: "unsorted services", mutate: func(p *Payload) {
+			p.RegisteredServices = []string{"profile", "orders", "search"}
+			p.Services[0], p.Services[1] = p.Services[1], p.Services[0]
+		}},
+		{name: "service count mismatch", mutate: func(p *Payload) {
+			p.RegisteredServices = []string{"orders", "profile"}
+		}},
+		{name: "service name mismatch", mutate: func(p *Payload) {
+			p.Services[0].Name = "profile"
+		}},
+		{name: "manifest hash format", mutate: func(p *Payload) { p.PolicyManifestHash = "md5:abc" }},
+		{name: "orders residual pii", mutate: func(p *Payload) { p.Services[0].ResidualPII = 1 }},
+		{name: "orders missing retained", mutate: func(p *Payload) { p.Services[0].RetainedRecords = nil }},
+		{name: "orders broken references", mutate: func(p *Payload) {
+			broken := int64(1)
+			p.Services[0].BrokenReferences = &broken
+		}},
+		{name: "orders search field", mutate: func(p *Payload) {
+			outbox := int64(0)
+			p.Services[0].OutboxPending = &outbox
+		}},
+		{name: "profile residual pii", mutate: func(p *Payload) { p.Services[1].ResidualPII = 1 }},
+		{name: "profile optional field", mutate: func(p *Payload) {
+			retained := int64(0)
+			p.Services[1].RetainedRecords = &retained
+		}},
+		{name: "search residual pii", mutate: func(p *Payload) { p.Services[2].ResidualPII = 2 }},
+		{name: "search outbox pending", mutate: func(p *Payload) {
+			pending := int64(1)
+			p.Services[2].OutboxPending = &pending
+		}},
+		{name: "search index lag negative", mutate: func(p *Payload) {
+			lag := int64(-1)
+			p.Services[2].IndexLagMS = &lag
+		}},
+		{name: "search orders field", mutate: func(p *Payload) {
+			retained := int64(0)
+			p.Services[2].RetainedRecords = &retained
+		}},
+		{name: "revocation false", mutate: func(p *Payload) { p.KeyRevocation.Revoked = false }},
+		{name: "revocation index", mutate: func(p *Payload) { p.KeyRevocation.LedgerIndex = 0 }},
+		{name: "revocation hash", mutate: func(p *Payload) { p.KeyRevocation.LedgerHash = "short" }},
+		{name: "revocation time", mutate: func(p *Payload) { p.KeyRevocation.RevokedAt = "not-a-time" }},
+		{name: "missing limitation", mutate: func(p *Payload) {
+			p.Limitations = p.Limitations[:2]
+		}},
+		{name: "wrong limitation text", mutate: func(p *Payload) {
+			p.Limitations[0] = "all services"
+		}},
+	}
+	for _, tc := range semanticCases {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := testPayload()
+			tc.mutate(&payload)
+			payloadBytes, err := MarshalPayload(payload)
+			if err != nil {
+				t.Fatalf("MarshalPayload: %v", err)
+			}
+			_, raw, err := SignPayload(payloadBytes, trusted.KeyID, privateKey)
+			if err != nil {
+				t.Fatalf("SignPayload: %v", err)
+			}
+			if _, _, err := VerifyEnvelope(raw, trusted, nil); err == nil {
+				t.Fatalf("VerifyEnvelope accepted payload case %q", tc.name)
+			}
+			if _, err := ValidateEnvelope(raw); err == nil {
+				t.Fatalf("ValidateEnvelope accepted payload case %q", tc.name)
+			}
+		})
+	}
+}
+
+func TestValidateEnvelopeAcceptsSignedValidPayload(t *testing.T) {
+	_, privateKey := testSigningKey(t)
+	_, raw := signedEnvelope(t, testPayload(), "verifier-dev-1", privateKey)
+	envelope, err := ValidateEnvelope(raw)
+	if err != nil {
+		t.Fatalf("ValidateEnvelope: %v", err)
+	}
+	if envelope.KeyID != "verifier-dev-1" {
+		t.Fatalf("envelope key_id = %q", envelope.KeyID)
+	}
+	if _, err := ValidateEnvelope([]byte(`{"payload_b64":"e30=","signature_b64":"` +
+		base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize)) + `","key_id":"k"}`)); err == nil {
+		t.Fatal("ValidateEnvelope accepted empty JSON object payload")
 	}
 }
