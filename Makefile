@@ -1,6 +1,9 @@
 .PHONY: up down ps logs health migrate seed secrets keys test integration correctness demo fmt vet
 
 COMPOSE ?= docker compose
+LUTHEN_UID ?= $(shell id -u)
+LUTHEN_GID ?= $(shell id -g)
+export LUTHEN_UID LUTHEN_GID
 
 up: keys
 	$(COMPOSE) up -d --build

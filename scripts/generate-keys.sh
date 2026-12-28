@@ -9,7 +9,7 @@ PRIVATE_KEY_PATH="${SECRETS_DIR}/verifier-signing-key"
 TRUSTED_KEY_PATH="${SECRETS_DIR}/trusted-key.json"
 
 if [ ! -f "$ENV_FILE" ]; then
-  cp .env.example "$ENV_FILE"
+  : >"$ENV_FILE"
 fi
 chmod 600 "$ENV_FILE"
 

@@ -42,7 +42,7 @@ services:
       - ./scripts/postgres-init.sh:/docker-entrypoint-initdb.d/10-init-databases.sh:ro
     healthcheck:
       <<: *healthcheck
-      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d postgres"]
     networks:
       - internal
 
@@ -170,6 +170,9 @@ services:
   verifier:
     <<: *luthen-service
     command: ["/app/bin/verifier"]
+    # Match the host user so the mode-0600 local signing key bind mount stays
+    # readable without widening its permissions.
+    user: "${LUTHEN_UID:-1000}:${LUTHEN_GID:-1000}"
     environment:
       PORT: "8086"
       POLICY_MANIFEST_PATH: /config/policy-manifest.json
