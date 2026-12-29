@@ -14,7 +14,6 @@ the project before.
 | [Implementation guide](implementation.md) | Repository layout, APIs, schemas, build order, and test plan |
 | [ADR index](adr/README.md) | The accepted decisions and the trade-offs behind them |
 | [Future work](future-work.md) | Deliberately deferred ideas; not part of v1 |
-| [Handoff](../handoff.md) | What exists today and the exact next step |
 | [Agent rules](../AGENTS.md) | Rules for anyone (human or AI) changing the repository |
 
 ## Reading order
@@ -27,8 +26,9 @@ If you are new to the project:
 4. Read the ADR for whichever part you are working on.
 5. Use [Implementation](implementation.md) when you are ready to build.
 
-If you are continuing implementation in a new session, read `AGENTS.md` and `handoff.md`
-first. The handoff is the source of truth for current state.
+If you are continuing implementation in a new session, read [AGENTS.md](../AGENTS.md) and
+the [Architecture](architecture.md) first. They describe the current v1 system and the
+constraints for any follow-up work.
 
 ## What is in v1
 

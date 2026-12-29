@@ -37,4 +37,3 @@ See [AGENTS.md](../../AGENTS.md) for the workflow.
 
 - [Architecture](../architecture.md) — how the pieces fit together.
 - [Implementation guide](../implementation.md) — layout, APIs, schemas, milestones.
-- [Handoff](../../handoff.md) — what exists now and what is next.

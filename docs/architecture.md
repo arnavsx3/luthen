@@ -3,7 +3,7 @@
 **Status:** design accepted; v1 complete through M7 (seven services, nine-step deletion saga, signed evidence, offline report/verify CLI, demo, and randomized correctness harness).
 **Audience:** anyone who wants to understand Luthen without reading every ADR first.
 **Companion documents:** [Implementation guide](implementation.md) ·
-[ADRs](adr/README.md) · [Handoff](../handoff.md)
+[ADRs](adr/README.md)
 
 This document explains **what Luthen does, how a deletion flows, and why its guarantees
 hold**. It also states the limits of those guarantees. The ADRs contain the decision records
@@ -846,5 +846,5 @@ Exact ports, DSNs, environment variables, and Make targets are in the
 
 - For the accepted decisions and alternatives: [ADR index](adr/README.md).
 - For APIs, schemas, repository layout, and build order: [Implementation guide](implementation.md).
-- For current state and the next command: [Handoff](../handoff.md).
+- For the demo and local commands: [README](../README.md).
 - For deliberately deferred ideas: [Future work](future-work.md).

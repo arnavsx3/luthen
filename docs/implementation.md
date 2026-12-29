@@ -21,7 +21,6 @@ Target layout after all milestones:
 luthen/
 ├── AGENTS.md
 ├── README.md
-├── handoff.md
 ├── Dockerfile                    # one multi-stage image building all cmd/ binaries
 ├── docker-compose.yml
 ├── Makefile
@@ -847,8 +846,8 @@ M7 `make demo` flow:
 ## 9. Milestone implementation plan
 
 Each milestone ships code, migrations (if changed), tests, acceptance evidence, and a
-handoff update. Do not start the next until the acceptance passes. ADRs are already
-written; read the listed one before coding.
+milestone status update in the docs. Do not start the next until the acceptance passes.
+ADRs are already written; read the listed one before coding.
 
 ### M0 — Scaffold and local topology (complete)
 
@@ -959,7 +958,7 @@ passes; tampering fails; report states scope/limitations; seeded PII absent.
 - `internal/testutil` randomized harness, `make correctness` (default 1,000).
 - `scripts/demo.sh` one-command demo; `make demo`.
 - README polish with actual verified commands/output, updated architecture/implementation
-  if code changed, `docs/future-work.md` check, final handoff.
+  if code changed, `docs/future-work.md` check, final docs pass.
 - Optional small CI workflow if it stays lightweight (`go test`, `go vet`; integration/
   correctness documented).
 - Resume bullets based only on measured results actually produced. Do not invent metrics.
@@ -992,7 +991,7 @@ tamper fails → restore key DB → decrypt fails; 1,000 correctness scenarios p
 ## 11. Open details for M0 and beyond
 
 These are intentionally left to the milestone that needs them; decide, test, and record in
-handoff/implementation when implemented:
+the implementation guide when implemented:
 
 - Exact retry/lease/verify-wait defaults (env-overridable; pick values that make local
   acceptance quick and tests controllable).

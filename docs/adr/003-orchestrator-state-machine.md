@@ -138,7 +138,7 @@ and retry with a new request if needed.
 - There is no automatic undo if a step fails permanently. A failed request is visible and
   may require operator action.
 - Retry tuning (attempts, backoff, verify wait) is configuration, not correctness; defaults
-  should make tests fast and must be documented in handoff/implementation.
+  should make tests fast and must be documented in the implementation guide.
 
 ## Interview questions
 

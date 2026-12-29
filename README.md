@@ -228,7 +228,6 @@ Postgres and are run locally with the commands above.
 - [Implementation guide](docs/implementation.md)
 - [ADRs](docs/adr/README.md)
 - [Future work](docs/future-work.md)
-- [Handoff](handoff.md)
 - [Agent rules](AGENTS.md)
 
 ## Running locally and local secrets

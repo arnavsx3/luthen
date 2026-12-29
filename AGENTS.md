@@ -6,15 +6,14 @@ Read it before touching code.
 ## 1. Read order for every session
 
 1. `AGENTS.md` (this file)
-2. `handoff.md` — current state, what is done, what is next
-3. `docs/architecture.md` — how the system works and why
-4. `docs/implementation.md` — repository layout, APIs, schemas, milestone plan
-5. The ADR(s) relevant to the milestone you are building (`docs/adr/`)
+2. `docs/architecture.md` — how the system works and why
+3. `docs/implementation.md` — repository layout, APIs, schemas, milestone plan
+4. The ADR(s) relevant to the milestone you are building (`docs/adr/`)
 
 Do not ask the user to re-explain the project or re-open scope decisions that are locked in
-the docs. The handoff file is the source of truth for **what exists**. The ADRs are the
-source of truth for **what was decided**. If those conflict, stop and flag the conflict
-explicitly, then fix the docs in the same change.
+the docs. The ADRs are the source of truth for **what was decided**. The architecture and
+implementation guide are the source of truth for **what exists**. If those conflict, stop
+and flag the conflict explicitly, then fix the docs in the same change.
 
 ## 2. Ownership and working agreement
 
@@ -146,14 +145,14 @@ These are the rules that make the guarantees true. Do not "simplify" them away.
 
 The build plan is M0 through M7 in `docs/implementation.md`.
 
-1. Read `handoff.md` and confirm the current milestone.
+1. Read `AGENTS.md` and the current docs to confirm the milestone state.
 2. Read the ADR(s) for that milestone.
 3. Implement the smallest complete slice for the milestone, including migrations, handlers,
    and an acceptance test.
 4. Run formatting, unit tests, integration tests, and the milestone acceptance command.
-5. Update `handoff.md` (what changed, commands that pass, exact next step) and any docs that
-   became stale. ADRs are immutable once accepted: if a decision changes, add a new ADR that
-   supersedes the old one.
+5. Update the relevant docs (README, architecture, implementation, or ADR index) and any
+   docs that became stale. ADRs are immutable once accepted: if a decision changes, add a
+   new ADR that supersedes the old one.
 6. Commit with good hygiene. Tell the user what to run; defer the five interview questions until
    the final project wrap-up.
 
@@ -167,7 +166,7 @@ Do not start milestone N+1 until milestone N's acceptance test passes.
 - [ ] The milestone acceptance test runs from a clean `make up`
 - [ ] No secrets, PII, plaintext DEKs, or generated binaries committed
 - [ ] Relevant ADR read; deviations resolved or documented
-- [ ] `handoff.md` updated with current state and next step
+- [ ] Relevant docs updated with any changed behavior or status
 - [ ] User-facing summary includes ADR explanation and run command (interview questions are
       deferred to final project wrap-up)
 
@@ -175,7 +174,7 @@ Do not start milestone N+1 until milestone N's acceptance test passes.
 
 Use Conventional Commits, imperative lowercase summaries, no trailing period:
 
-- `docs:` documentation, ADRs, handoff
+- `docs:` documentation, ADRs, repository guides
 - `feat(scope):` new behaviour
 - `fix(scope):` bug fix
 - `test(scope):` tests only
@@ -192,13 +191,12 @@ Rules:
 - Push after every verified commit. Run the relevant build/tests before pushing; do not
   leave a stack of local commits unpushed. If a pushed slice needs correction, add a
   small `fix(...)` commit and push it immediately.
-- Do not use a handoff-specific commit scope such as `docs(handoff):`; fold handoff updates
-  into the normal milestone commit (or an unscoped `docs:` commit).
+- Fold documentation updates into the normal milestone commit (or an unscoped `docs:` commit).
 - Do not commit `.env`, keys, database volumes, binaries, coverage files, or downloaded data.
 - Do not rewrite pushed history without explicit user approval.
 - Never leave the repo dirty at the end of a session.
-- The initial repository history is intentionally four commits: README, AGENTS, handoff,
-  and docs. After that, follow normal milestone commits.
+- The initial repository history is intentionally three commits: README, AGENTS, and docs.
+  After that, follow normal milestone commits.
 
 ## 8. Code and repo conventions
 
@@ -244,5 +242,5 @@ Rules:
 
 ## 11. Current state
 
-See `handoff.md`. When in doubt, fix the handoff so the next session can start in under
-five minutes.
+See `README.md`, `docs/architecture.md`, and `docs/implementation.md` for the current
+system state. Keep those docs accurate so the next session can start in under five minutes.
