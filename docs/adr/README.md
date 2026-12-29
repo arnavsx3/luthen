@@ -31,7 +31,7 @@ See [AGENTS.md](../../AGENTS.md) for the workflow.
 - **Building M4:** ADR-005.
 - **Building M5:** ADR-006.
 - **Building M6:** ADR-007.
-- **Building M7:** ADR-008.
+- **Understanding the test strategy:** ADR-008.
 
 ## Related documents
 

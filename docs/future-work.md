@@ -54,9 +54,9 @@ implement anything here without an explicit scope change from the project owner.
 - **Kubernetes, Terraform, multi-region, Temporal, Kafka.** Operations/distributed-runtime
   choices excluded from v1 so the project stays local, small, and backend-focused.
 
-- **Load testing and throughput/latency SLOs.** The 1,000-case randomized harness is a
-  correctness run, not a load test. Reporting a p50/p95 completion time is informational
-  only.
+- **Load testing and throughput/latency SLOs.** The 1,000-scenario deterministic
+  correctness harness (M7) is a correctness run, not a load test. Any completion-time
+  observation is informational only and must not be presented as throughput evidence.
 
 - **Crash/chaos matrix and kill -9 drills.** Deterministic hooks and restart/restore tests
   cover the correctness races. A chaos program would change the project's identity and

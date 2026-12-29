@@ -1,6 +1,6 @@
 # Architecture
 
-**Status:** design accepted; M6 complete (Verifier, signed evidence, orchestrator step 9 `verify_and_sign`, offline report/verify CLI), M7 is next.
+**Status:** design accepted; v1 complete through M7 (seven services, nine-step deletion saga, signed evidence, offline report/verify CLI, demo, and randomized correctness harness).
 **Audience:** anyone who wants to understand Luthen without reading every ADR first.
 **Companion documents:** [Implementation guide](implementation.md) ·
 [ADRs](adr/README.md) · [Handoff](../handoff.md)

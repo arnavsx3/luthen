@@ -1,6 +1,6 @@
 # Implementation guide
 
-**Status:** design accepted; **M6 complete** (Verifier service, Ed25519-signed evidence, orchestrator step 9 `verify_and_sign`, offline `luthen report`/`verify` CLI, and local key/pepper generation; all nine current steps). M7 is next.
+**Status:** design accepted; **v1 complete through M7** (seven services, nine-step saga, signed evidence, offline `luthen report`/`verify` CLI, one-command demo, and the 1,000-scenario randomized correctness harness).
 **Audience:** whoever is building the next milestone.
 **Read first:** [Architecture](architecture.md) and [AGENTS.md](../AGENTS.md). The ADRs are
 linked throughout.
@@ -952,7 +952,7 @@ still fails (ledger intact); old wrapped DEK/key_id still fails; torn EOF recove
 **Acceptance:** `luthen verify --report report.json --trusted-key ... --manifest ...`
 passes; tampering fails; report states scope/limitations; seeded PII absent.
 
-### M7 — Demo, randomized correctness harness, polish
+### M7 — Demo, randomized correctness harness, polish (complete)
 
 **ADR:** [008](adr/008-deterministic-testing.md) · **Depends on:** M6
 
