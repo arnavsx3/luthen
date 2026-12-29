@@ -54,9 +54,21 @@ integration:
 	KEYS_TEST_DATABASE_URL='$(KEYS_TEST_DATABASE_URL)' \
 	go test -p 1 -tags=integration ./...
 
+CORRECTNESS_SCENARIOS ?=
+CORRECTNESS_SEED ?=
+
 correctness:
-	@echo "correctness: not implemented until M7" >&2
-	@exit 1
+	@docker compose ps --status running --services | grep -qx postgres || { echo "correctness: postgres is not running; run 'make up' first" >&2; exit 1; }
+	IDENTITY_TEST_DATABASE_URL='$(IDENTITY_TEST_DATABASE_URL)' \
+	PROFILE_TEST_DATABASE_URL='$(PROFILE_TEST_DATABASE_URL)' \
+	ORDERS_TEST_DATABASE_URL='$(ORDERS_TEST_DATABASE_URL)' \
+	SEARCH_SOURCE_TEST_DATABASE_URL='$(SEARCH_SOURCE_TEST_DATABASE_URL)' \
+	SEARCH_INDEX_TEST_DATABASE_URL='$(SEARCH_INDEX_TEST_DATABASE_URL)' \
+	ORCHESTRATOR_TEST_DATABASE_URL='$(ORCHESTRATOR_TEST_DATABASE_URL)' \
+	KEYS_TEST_DATABASE_URL='$(KEYS_TEST_DATABASE_URL)' \
+	CORRECTNESS_SCENARIOS='$(CORRECTNESS_SCENARIOS)' \
+	CORRECTNESS_SEED='$(CORRECTNESS_SEED)' \
+	go test -count=1 -p 1 -tags=correctness ./internal/testutil -run '^TestCorrectnessHarness$$' -timeout 30m -v
 
 demo:
 	@echo "demo: not implemented until M7" >&2
