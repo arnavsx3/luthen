@@ -65,6 +65,23 @@ func correctnessSettings(t *testing.T) (int, int64) {
 	return scenarios, seed
 }
 
+func TestCorrectnessHarness(t *testing.T) {
+	scenarios, seed := correctnessSettings(t)
+	t.Logf("correctness harness: seed=%d scenarios=%d (randomized correctness run, not a load test)", seed, scenarios)
+
+	env := newCorrectnessEnv(t)
+	for i := 0; i < scenarios; i++ {
+		runCorrectnessScenario(t, env, i, seed)
+	}
+	if err := keys.ValidateLedgerFile(env.ledgerPath); err != nil {
+		t.Fatalf("seed=%d final ledger validation: %v", seed, err)
+	}
+	if err := env.keysSvc.CheckLedger(context.Background()); err != nil {
+		t.Fatalf("seed=%d final ledger check: %v", seed, err)
+	}
+	t.Logf("correctness harness: %d/%d scenarios passed", scenarios, scenarios)
+}
+
 type correctnessScenario struct {
 	t      *testing.T
 	env    *correctnessEnv
@@ -129,6 +146,34 @@ type httpOutcome struct {
 type workOutcome struct {
 	didWork bool
 	err     error
+}
+
+func runCorrectnessScenario(t *testing.T, env *correctnessEnv, index int, seed int64) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	userID := testutil.MustUUID(t)
+	hooks := newScenarioHooks(userID)
+	env.router.register(hooks)
+	defer func() {
+		cancel()
+		hooks.releaseAll()
+		env.router.unregister(userID)
+	}()
+
+	scenarioRNG := rand.New(rand.NewSource(seed + int64(index)*7919))
+	sc := &correctnessScenario{
+		t:              t,
+		env:            env,
+		index:          index,
+		seed:           seed,
+		ctx:            ctx,
+		rng:            scenarioRNG,
+		userID:         userID,
+		hooks:          hooks,
+		token:          strings.ReplaceAll(testutil.MustUUID(t).String(), "-", ""),
+		expectedOrders: make(map[string]orderFinancial),
+	}
+	sc.run()
 }
 
 func (s *correctnessScenario) fail(format string, args ...any) {
@@ -236,6 +281,676 @@ func (s *correctnessScenario) waitHTTP(ch <-chan httpOutcome, label string) json
 		s.fail("%s: timed out waiting for HTTP response", label)
 	}
 	return jsonResult{}
+}
+
+func (s *correctnessScenario) run() {
+	rng := s.rng
+	env := s.env
+	token := s.token
+
+	orderCount := rng.Intn(4)
+	docCount := rng.Intn(4)
+	backupPresent := rng.Intn(2) == 0
+	duplicateRequest := rng.Intn(2) == 0
+	leaseCrash := rng.Intn(100) < 10
+	holdProfile := rng.Intn(100) < 25
+	ordersHoldChoice := rng.Intn(100)
+	holdCustomer := ordersHoldChoice < 20
+	holdOrder := orderCount > 0 && ordersHoldChoice >= 20 && ordersHoldChoice < 40
+	holdDoc := docCount > 0 && rng.Intn(100) < 25
+	searchPlanChoice := rng.Intn(100)
+	pausedUpsert := docCount > 0 && searchPlanChoice < 20
+	delayedUpserts := docCount > 0 && !pausedUpsert && searchPlanChoice >= 20 && searchPlanChoice < 35
+	initialDrain := !pausedUpsert && !delayedUpserts
+	indexFailChoice := rng.Intn(100)
+	indexFailUpsert := initialDrain && docCount > 0 && indexFailChoice < 12
+	indexFailEvict := !pausedUpsert && indexFailChoice >= 12 && indexFailChoice < 28
+	stalePost := rng.Intn(100) < 15
+	keyCrash := rng.Intn(100) < 30
+	keyDBRestore := rng.Intn(100) < 5
+	retryOrdersErase := rng.Intn(100) < 20
+	s.backupPresent = backupPresent
+
+	revocationsBefore, err := env.ledger.Revocations()
+	if err != nil {
+		s.fail("read ledger before scenario: %v", err)
+	}
+	expectedLedgerIndex := int64(len(revocationsBefore) + 1)
+
+	// Seed identity, profile, customer, orders, search documents, key, and
+	// optional backup. All PII values are tracked so report bytes can be
+	// checked for absence at completion.
+	tag := token[:8]
+	sessionRes := s.do(http.MethodPost, env.identityServer.URL+"/v1/sessions", nil,
+		map[string]string{"user_id": s.userID.String()})
+	s.expectStatus(sessionRes, http.StatusCreated, "seed session")
+
+	profile := profileData{
+		email:    "profile-" + tag + "@example.test",
+		fullName: "Profile Person " + tag,
+		bio:      "Profile bio " + tag,
+	}
+	s.addPII(profile.email, profile.fullName, profile.bio)
+	profileRes := s.do(http.MethodPut, env.profileServer.URL+"/v1/profiles/"+s.userID.String(), nil,
+		map[string]any{"email": profile.email, "full_name": profile.fullName, "bio": profile.bio})
+	s.expectStatus(profileRes, http.StatusOK, "seed profile")
+
+	heldProfile := profileData{
+		email:    "held-profile-" + tag + "@example.test",
+		fullName: "Held Profile " + tag,
+		bio:      "Held bio " + tag,
+	}
+	if holdProfile {
+		s.addPII(heldProfile.email, heldProfile.fullName, heldProfile.bio)
+	}
+
+	customer := customerData{
+		email:    "customer-" + tag + "@example.test",
+		fullName: "Customer Person " + tag,
+		phone:    "+1-555-" + token[8:16],
+	}
+	s.addPII(customer.email, customer.fullName, customer.phone)
+	customerRes := s.do(http.MethodPut, env.ordersServer.URL+"/v1/customers/"+s.userID.String(), nil,
+		map[string]any{"email": customer.email, "full_name": customer.fullName, "phone": customer.phone})
+	s.expectStatus(customerRes, http.StatusOK, "seed customer")
+
+	heldCustomer := customerData{
+		email:    "held-customer-" + tag + "@example.test",
+		fullName: "Held Customer " + tag,
+		phone:    "+1-555-" + token[16:24],
+	}
+	if holdCustomer {
+		s.addPII(heldCustomer.email, heldCustomer.fullName, heldCustomer.phone)
+	}
+
+	orderSpecs := make([]orderSpec, orderCount)
+	for i := range orderSpecs {
+		spec := orderSpec{
+			amountCents:     int64(100 + rng.Intn(10000)),
+			currency:        []string{"USD", "EUR", "GBP"}[rng.Intn(3)],
+			status:          []string{"paid", "pending", "shipped", "refunded"}[rng.Intn(4)],
+			shippingName:    fmt.Sprintf("Shipping Name %s %d", tag, i),
+			shippingAddress: fmt.Sprintf("%d Synthetic Street %s %d", 100+rng.Intn(900), tag, i),
+		}
+		s.addPII(spec.shippingName, spec.shippingAddress)
+		orderSpecs[i] = spec
+	}
+	normalOrderLimit := orderCount
+	if holdOrder {
+		normalOrderLimit = orderCount - 1
+	}
+	for i := 0; i < normalOrderLimit; i++ {
+		orderID := s.createOrder(orderSpecs[i])
+		s.recordExpectedOrder(orderSpecs[i], orderID)
+	}
+
+	docs := make([]docSpec, docCount)
+	for i := range docs {
+		id := testutil.MustUUID(s.t)
+		title := fmt.Sprintf("Search Title %s %d", tag, i)
+		body := fmt.Sprintf("Search Body %s %d", tag, i)
+		s.addPII(title, body)
+		docs[i] = docSpec{id: id, title: title, body: body}
+		res := s.do(http.MethodPut,
+			env.searchServer.URL+"/v1/users/"+s.userID.String()+"/documents/"+id.String(), nil,
+			map[string]string{"title": title, "body": body})
+		s.expectStatus(res, http.StatusOK, "seed search document")
+	}
+	expectedDocs := make(map[string]docSpec, len(docs))
+	for _, doc := range docs {
+		expectedDocs[doc.id.String()] = doc
+	}
+	heldDoc := docSpec{}
+	if holdDoc {
+		base := docs[docCount-1]
+		heldDoc = docSpec{
+			id:    base.id,
+			title: "Held Search Title " + tag,
+			body:  "Held Search Body " + tag,
+		}
+		s.addPII(heldDoc.title, heldDoc.body)
+	}
+
+	keySnap := s.seedKey(duplicateRequest)
+	s.keySnap = keySnap
+	if backupPresent {
+		backupClient := backup.NewHTTPClient(env.keysServer.URL, env.client)
+		plaintext := "backup plaintext " + tag
+		s.addPII(plaintext)
+		created, err := backup.Create(s.ctx, backupClient, env.blobs, s.userID, []byte(plaintext))
+		if err != nil {
+			s.fail("create backup: %v", err)
+		}
+		if created.KeyID != keySnap.keyID || created.BlobID == "" {
+			s.fail("create backup = %+v, want key_id %s and blob id", created, keySnap.keyID.String())
+		}
+		restored, err := backup.Restore(s.ctx, backupClient, env.blobs, s.userID, keySnap.keyID, created.BlobID)
+		if err != nil {
+			s.fail("restore backup before revocation: %v", err)
+		}
+		if string(restored) != plaintext {
+			s.fail("restored backup plaintext = %q, want %q", restored, plaintext)
+		}
+		encrypted, err := env.blobs.Get(s.ctx, created.BlobID)
+		if err != nil {
+			s.fail("read encrypted backup blob: %v", err)
+		}
+		if bytes.Contains(encrypted, []byte(plaintext)) {
+			s.fail("encrypted backup blob contains plaintext")
+		}
+		s.backupBlobID = created.BlobID
+	}
+
+	if initialDrain && docCount > 0 {
+		if indexFailUpsert {
+			s.hooks.armIndexFailure("upsert")
+		}
+		expectedInjected := 0
+		if indexFailUpsert {
+			expectedInjected = 1
+		}
+		s.drainSearchOutbox(expectedInjected)
+		derived := s.countSearchIndexDocs()
+		if derived != int64(docCount) {
+			s.fail("after initial outbox drain derived docs = %d, want %d", derived, docCount)
+		}
+	}
+
+	idempotencyKey := "correctness-" + testutil.MustUUID(s.t).String()
+	requestID := s.createDeletionRequest(idempotencyKey)
+	if duplicateRequest {
+		replay := s.do(http.MethodPost, env.orchServer.URL+"/v1/deletion-requests",
+			map[string]string{"Idempotency-Key": idempotencyKey},
+			map[string]string{"user_id": s.userID.String()})
+		s.expectStatus(replay, http.StatusAccepted, "duplicate deletion request")
+		var replayBody struct {
+			RequestID pgtype.UUID `json:"request_id"`
+			Status    string      `json:"status"`
+		}
+		s.decode(replay, "duplicate deletion request", &replayBody)
+		if replayBody.RequestID != requestID || replayBody.Status != "pending" {
+			s.fail("duplicate deletion request = %+v, want %s pending", replayBody, requestID.String())
+		}
+
+		conflictUser := testutil.MustUUID(s.t)
+		conflict := s.do(http.MethodPost, env.orchServer.URL+"/v1/deletion-requests",
+			map[string]string{"Idempotency-Key": idempotencyKey},
+			map[string]string{"user_id": conflictUser.String()})
+		s.expectError(conflict, http.StatusConflict, "idempotency_conflict", "idempotency key conflict")
+
+		active := s.do(http.MethodPost, env.orchServer.URL+"/v1/deletion-requests",
+			map[string]string{"Idempotency-Key": "other-" + testutil.MustUUID(s.t).String()},
+			map[string]string{"user_id": s.userID.String()})
+		s.expectError(active, http.StatusConflict, "request_in_progress", "active request conflict")
+		var activeBody api.ErrorResponse
+		s.decode(active, "active request conflict", &activeBody)
+		details, ok := activeBody.Error.Details.(map[string]any)
+		if !ok || details["request_id"] != requestID.String() {
+			s.fail("active request conflict details = %+v, want request_id %s", activeBody.Error.Details, requestID.String())
+		}
+	}
+
+	var pausedBarrier *testBarrier
+	var pausedCh <-chan workOutcome
+	if pausedUpsert {
+		pausedBarrier = s.hooks.armBeforeUpsert()
+		ch := make(chan workOutcome, 1)
+		go func() {
+			didWork, err := env.searchSvc.ProcessOnce(s.ctx)
+			ch <- workOutcome{didWork: didWork, err: err}
+		}()
+		pausedCh = ch
+		s.waitBarrierReached(pausedBarrier, "search upsert before index apply")
+	}
+
+	// Step 1: tombstone_identity, optionally with a lease-expiry recovery.
+	if leaseCrash {
+		leaseBarrier := s.hooks.armLease("tombstone_identity")
+		staleCh := s.startOrchStep()
+		s.waitBarrierReached(leaseBarrier, "orchestrator after tombstone effect")
+		env.clock.Advance(correctnessLeaseDuration + time.Second)
+		s.runOrchStep("reclaimed tombstone_identity")
+		leaseBarrier.releaseNow()
+		s.waitWork(staleCh, "stale tombstone_identity worker")
+	} else {
+		s.runOrchStep("tombstone_identity")
+	}
+
+	// Step 2: fence_profile with an optional held pre-fence write and post-fence attempt.
+	if holdProfile {
+		barrier := s.hooks.armWrite("profile")
+		writeCh := make(chan httpOutcome, 1)
+		go func() {
+			res, err := doJSONRequest(s.ctx, env.client, http.MethodPut,
+				env.profileServer.URL+"/v1/profiles/"+s.userID.String(), nil,
+				map[string]any{
+					"email":     heldProfile.email,
+					"full_name": heldProfile.fullName,
+					"bio":       heldProfile.bio,
+				})
+			writeCh <- httpOutcome{res: res, err: err}
+		}()
+		s.waitBarrierReached(barrier, "held pre-fence profile write")
+		stepCh := s.startOrchStep()
+		testutil.WaitForFenceLockWait(s.t, env.profilePool)
+		barrier.releaseNow()
+		writeRes := s.waitHTTP(writeCh, "held pre-fence profile write")
+		s.expectStatus(writeRes, http.StatusOK, "held pre-fence profile write")
+		s.waitWork(stepCh, "fence_profile")
+		s.hooks.clearWrite()
+		profile = heldProfile
+	} else {
+		s.runOrchStep("fence_profile")
+	}
+	blockedProfile := s.do(http.MethodPut, env.profileServer.URL+"/v1/profiles/"+s.userID.String(), nil,
+		map[string]any{
+			"email":     "blocked-profile-" + tag + "@example.test",
+			"full_name": "Blocked Profile " + tag,
+			"bio":       "blocked bio " + tag,
+		})
+	s.expectError(blockedProfile, http.StatusConflict, "fenced", "post-fence profile write")
+	var storedEmail, storedFullName string
+	var storedBio pgtype.Text
+	if err := env.profilePool.QueryRow(s.ctx, `
+		SELECT email, full_name, bio FROM profiles WHERE user_id = $1
+	`, s.userID).Scan(&storedEmail, &storedFullName, &storedBio); err != nil {
+		s.fail("read profile after fence step: %v", err)
+	}
+	if storedEmail != profile.email || storedFullName != profile.fullName ||
+		!storedBio.Valid || storedBio.String != profile.bio {
+		s.fail("profile after post-fence attempt = (%q, %q, %v), want %+v",
+			storedEmail, storedFullName, storedBio, profile)
+	}
+
+	// Step 3: fence_orders with an optional held pre-fence write and post-fence attempts.
+	if holdCustomer {
+		barrier := s.hooks.armWrite("customer")
+		writeCh := make(chan httpOutcome, 1)
+		go func() {
+			res, err := doJSONRequest(s.ctx, env.client, http.MethodPut,
+				env.ordersServer.URL+"/v1/customers/"+s.userID.String(), nil,
+				map[string]any{
+					"email":     heldCustomer.email,
+					"full_name": heldCustomer.fullName,
+					"phone":     heldCustomer.phone,
+				})
+			writeCh <- httpOutcome{res: res, err: err}
+		}()
+		s.waitBarrierReached(barrier, "held pre-fence customer write")
+		stepCh := s.startOrchStep()
+		testutil.WaitForFenceLockWait(s.t, env.ordersPool)
+		barrier.releaseNow()
+		writeRes := s.waitHTTP(writeCh, "held pre-fence customer write")
+		s.expectStatus(writeRes, http.StatusOK, "held pre-fence customer write")
+		s.waitWork(stepCh, "fence_orders")
+		s.hooks.clearWrite()
+		customer = heldCustomer
+	} else if holdOrder {
+		spec := orderSpecs[orderCount-1]
+		barrier := s.hooks.armWrite("order")
+		writeCh := make(chan httpOutcome, 1)
+		go func() {
+			res, err := doJSONRequest(s.ctx, env.client, http.MethodPost,
+				env.ordersServer.URL+"/v1/orders", nil,
+				map[string]any{
+					"customer_id":      s.userID.String(),
+					"amount_cents":     spec.amountCents,
+					"currency":         spec.currency,
+					"status":           spec.status,
+					"shipping_name":    spec.shippingName,
+					"shipping_address": spec.shippingAddress,
+				})
+			writeCh <- httpOutcome{res: res, err: err}
+		}()
+		s.waitBarrierReached(barrier, "held pre-fence order write")
+		stepCh := s.startOrchStep()
+		testutil.WaitForFenceLockWait(s.t, env.ordersPool)
+		barrier.releaseNow()
+		writeRes := s.waitHTTP(writeCh, "held pre-fence order write")
+		orderID := s.parseOrderID(writeRes, "held pre-fence order write")
+		s.recordExpectedOrder(spec, orderID)
+		s.waitWork(stepCh, "fence_orders")
+		s.hooks.clearWrite()
+	} else {
+		s.runOrchStep("fence_orders")
+	}
+	blockedCustomer := s.do(http.MethodPut, env.ordersServer.URL+"/v1/customers/"+s.userID.String(), nil,
+		map[string]any{
+			"email":     "blocked-customer-" + tag + "@example.test",
+			"full_name": "Blocked Customer " + tag,
+			"phone":     "+1-555-0000",
+		})
+	s.expectError(blockedCustomer, http.StatusConflict, "fenced", "post-fence customer write")
+	blockedOrder := s.do(http.MethodPost, env.ordersServer.URL+"/v1/orders", nil,
+		map[string]any{
+			"customer_id":      s.userID.String(),
+			"amount_cents":     99999,
+			"currency":         "USD",
+			"status":           "blocked",
+			"shipping_name":    "Blocked Order " + tag,
+			"shipping_address": "Blocked Address " + tag,
+		})
+	s.expectError(blockedOrder, http.StatusConflict, "fenced", "post-fence order write")
+
+	var customerEmail, customerFullName, customerPhone pgtype.Text
+	if err := env.ordersPool.QueryRow(s.ctx, `
+		SELECT email, full_name, phone FROM customers WHERE user_id = $1
+	`, s.userID).Scan(&customerEmail, &customerFullName, &customerPhone); err != nil {
+		s.fail("read customer after fence step: %v", err)
+	}
+	if !customerEmail.Valid || customerEmail.String != customer.email ||
+		!customerFullName.Valid || customerFullName.String != customer.fullName ||
+		!customerPhone.Valid || customerPhone.String != customer.phone {
+		s.fail("customer after post-fence attempts = (%v, %v, %v), want %+v",
+			customerEmail, customerFullName, customerPhone, customer)
+	}
+	s.verifyFinancialSnapshot("after fence_orders")
+
+	// Step 4: fence_search with an optional held pre-fence write and post-fence attempt.
+	if holdDoc {
+		barrier := s.hooks.armWrite("doc")
+		writeCh := make(chan httpOutcome, 1)
+		go func() {
+			res, err := doJSONRequest(s.ctx, env.client, http.MethodPut,
+				env.searchServer.URL+"/v1/users/"+s.userID.String()+"/documents/"+heldDoc.id.String(), nil,
+				map[string]string{"title": heldDoc.title, "body": heldDoc.body})
+			writeCh <- httpOutcome{res: res, err: err}
+		}()
+		s.waitBarrierReached(barrier, "held pre-fence document write")
+		stepCh := s.startOrchStep()
+		testutil.WaitForFenceLockWait(s.t, env.searchSourcePool)
+		barrier.releaseNow()
+		writeRes := s.waitHTTP(writeCh, "held pre-fence document write")
+		s.expectStatus(writeRes, http.StatusOK, "held pre-fence document write")
+		s.waitWork(stepCh, "fence_search")
+		s.hooks.clearWrite()
+		expectedDocs[heldDoc.id.String()] = heldDoc
+	} else {
+		s.runOrchStep("fence_search")
+	}
+	var outboxBefore int64
+	if err := env.searchSourcePool.QueryRow(s.ctx, `
+		SELECT count(*) FROM outbox WHERE user_id = $1
+	`, s.userID).Scan(&outboxBefore); err != nil {
+		s.fail("count search outbox before post-fence write: %v", err)
+	}
+	blockedDocID := testutil.MustUUID(s.t)
+	if docCount > 0 {
+		blockedDocID = docs[0].id
+	}
+	blockedDoc := s.do(http.MethodPut,
+		env.searchServer.URL+"/v1/users/"+s.userID.String()+"/documents/"+blockedDocID.String(), nil,
+		map[string]string{"title": "Blocked Search Title " + tag, "body": "Blocked Search Body " + tag})
+	s.expectError(blockedDoc, http.StatusConflict, "fenced", "post-fence document write")
+	s.verifySourceDocuments(expectedDocs)
+	var outboxAfter int64
+	if err := env.searchSourcePool.QueryRow(s.ctx, `
+		SELECT count(*) FROM outbox WHERE user_id = $1
+	`, s.userID).Scan(&outboxAfter); err != nil {
+		s.fail("count search outbox after post-fence write: %v", err)
+	}
+	if outboxAfter != outboxBefore {
+		s.fail("post-fence document write changed outbox count from %d to %d", outboxBefore, outboxAfter)
+	}
+
+	// Step 5: delete_profile. Orders PII remains until anonymize_orders.
+	s.runOrchStep("delete_profile")
+	var profileRows int64
+	if err := env.profilePool.QueryRow(s.ctx, `
+		SELECT count(*) FROM profiles WHERE user_id = $1
+	`, s.userID).Scan(&profileRows); err != nil {
+		s.fail("count profiles after delete_profile: %v", err)
+	}
+	if profileRows != 0 {
+		s.fail("profiles after delete_profile = %d, want 0", profileRows)
+	}
+	getProfile := s.do(http.MethodGet, env.profileServer.URL+"/v1/profiles/"+s.userID.String(), nil, nil)
+	s.expectError(getProfile, http.StatusNotFound, "not_found", "profile after delete_profile")
+	if err := env.ordersPool.QueryRow(s.ctx, `
+		SELECT email FROM customers WHERE user_id = $1
+	`, s.userID).Scan(&customerEmail); err != nil {
+		s.fail("read customer before anonymize_orders: %v", err)
+	}
+	if !customerEmail.Valid || customerEmail.String != customer.email {
+		s.fail("customer PII changed before anonymize_orders: %v, want %q", customerEmail, customer.email)
+	}
+
+	// Step 6: anonymize_orders. PII is nulled; financial fields and rows remain.
+	s.runOrchStep("anonymize_orders")
+	anonymizedAt := s.checkOrdersAnonymized("after anonymize_orders")
+	if retryOrdersErase {
+		retry := s.do(http.MethodPost,
+			env.ordersServer.URL+"/internal/v1/users/"+s.userID.String()+"/erase", nil,
+			map[string]any{"request_id": requestID.String(), "epoch": 1})
+		s.expectStatus(retry, http.StatusOK, "retry orders erase")
+		var retryBody struct {
+			Anonymized      bool  `json:"anonymized"`
+			RetainedRecords int64 `json:"retained_records"`
+		}
+		s.decode(retry, "retry orders erase", &retryBody)
+		if !retryBody.Anonymized || retryBody.RetainedRecords != int64(orderCount) {
+			s.fail("retry orders erase = %+v, want anonymized retained %d", retryBody, orderCount)
+		}
+		retryAnonymizedAt := s.checkOrdersAnonymized("after retry orders erase")
+		if !retryAnonymizedAt.Equal(anonymizedAt) {
+			s.fail("retry orders erase changed anonymized_at from %s to %s", anonymizedAt, retryAnonymizedAt)
+		}
+	}
+	s.checkOrdersAttestation(orderCount)
+
+	// Step 7: evict_search and outbox convergence, including delayed, paused,
+	// stale, and redelivered worker paths.
+	s.runOrchStep("evict_search")
+	var sourceDocs int64
+	if err := env.searchSourcePool.QueryRow(s.ctx, `
+		SELECT count(*) FROM documents WHERE user_id = $1
+	`, s.userID).Scan(&sourceDocs); err != nil {
+		s.fail("count source documents after evict_search: %v", err)
+	}
+	if sourceDocs != 0 {
+		s.fail("source documents after evict_search = %d, want 0", sourceDocs)
+	}
+	var pendingEvicts int64
+	if err := env.searchSourcePool.QueryRow(s.ctx, `
+		SELECT count(*) FROM outbox
+		WHERE user_id = $1 AND op = 'evict' AND epoch = 1 AND processed_at IS NULL
+	`, s.userID).Scan(&pendingEvicts); err != nil {
+		s.fail("count pending evict events: %v", err)
+	}
+	if pendingEvicts != 1 {
+		s.fail("pending evict events = %d, want 1", pendingEvicts)
+	}
+	if pausedUpsert {
+		for {
+			didWork, err := env.searchSvc.ProcessOnce(s.ctx)
+			if err != nil {
+				s.fail("process unlocked outbox events while upsert paused: %v", err)
+			}
+			if !didWork {
+				break
+			}
+		}
+		status, epoch := s.readDerivedFence()
+		if status != "fenced" || epoch != 1 {
+			s.fail("derived fence while upsert paused = (%q, %d), want (fenced, 1)", status, epoch)
+		}
+		if derived := s.countSearchIndexDocs(); derived != 0 {
+			s.fail("derived docs after evict while upsert paused = %d, want 0", derived)
+		}
+		pausedBarrier.releaseNow()
+		s.waitWork(pausedCh, "paused stale upsert worker")
+		s.drainSearchOutbox(0)
+	} else {
+		expectedInjected := 0
+		if indexFailEvict {
+			s.hooks.armIndexFailure("evict")
+			expectedInjected = 1
+		}
+		s.drainSearchOutbox(expectedInjected)
+	}
+	expectedFailures := 0
+	if indexFailUpsert {
+		expectedFailures++
+	}
+	if indexFailEvict {
+		expectedFailures++
+	}
+	if got := s.hooks.indexFailureCount(); got != expectedFailures {
+		s.fail("injected index failures = %d, want %d", got, expectedFailures)
+	}
+	s.verifySearchConverged("after evict_search")
+	s.checkSearchAttestation()
+
+	// Step 8: revoke_keys, including ledger-first crash retry and idempotent revoke.
+	if keyCrash {
+		s.hooks.armKeyDeleteFailure()
+		s.runOrchStep("revoke_keys first attempt")
+		if got := s.hooks.keyFailureCount(); got != 1 {
+			s.fail("injected key delete failures after first attempt = %d, want 1", got)
+		}
+		var stepStatus string
+		var attempts int
+		var lastError pgtype.Text
+		if err := env.orchPool.QueryRow(s.ctx, `
+			SELECT status, attempts, last_error
+			FROM deletion_steps
+			WHERE request_id = $1 AND step_name = 'revoke_keys'
+		`, requestID).Scan(&stepStatus, &attempts, &lastError); err != nil {
+			s.fail("read revoke_keys crash-window status: %v", err)
+		}
+		if stepStatus != "pending" || attempts != 1 || !lastError.Valid {
+			s.fail("revoke_keys crash-window step = (%q, %d, %v), want pending attempt 1 with error",
+				stepStatus, attempts, lastError)
+		}
+		crashWindowRevocation := s.getRevocationStatus()
+		if !crashWindowRevocation.Revoked || crashWindowRevocation.LedgerIndex != expectedLedgerIndex ||
+			len(crashWindowRevocation.LedgerHash) != 64 || crashWindowRevocation.RevokedAt == nil {
+			s.fail("crash-window revocation = %+v, want ledger index %d", crashWindowRevocation, expectedLedgerIndex)
+		}
+		var liveKeys int64
+		if err := env.keysPool.QueryRow(s.ctx, `
+			SELECT count(*) FROM user_keys WHERE user_id = $1
+		`, s.userID).Scan(&liveKeys); err != nil {
+			s.fail("count live keys in crash window: %v", err)
+		}
+		if liveKeys != 1 {
+			s.fail("live keys in crash window = %d, want 1", liveKeys)
+		}
+		s.assertKeysHTTPRevoked(env.keysServer.URL, "crash-window keys")
+		s.assertKeysServiceRevoked(env.keysSvc, keySnap, "crash-window keys")
+		env.clock.Advance(correctnessRetryAdvance)
+		s.runOrchStep("revoke_keys retry")
+		if got := s.hooks.keyFailureCount(); got != 1 {
+			s.fail("injected key delete failures after retry = %d, want 1", got)
+		}
+	} else {
+		s.runOrchStep("revoke_keys")
+	}
+	revocation := s.getRevocationStatus()
+	if !revocation.Revoked || revocation.UserID != s.userID ||
+		revocation.RevokedAt == nil || revocation.LedgerIndex != expectedLedgerIndex ||
+		len(revocation.LedgerHash) != 64 {
+		s.fail("revocation status = %+v, want revoked ledger index %d", revocation, expectedLedgerIndex)
+	}
+	revocationsAfter, err := env.ledger.Revocations()
+	if err != nil {
+		s.fail("read ledger after revoke_keys: %v", err)
+	}
+	if len(revocationsAfter) != len(revocationsBefore)+1 {
+		s.fail("ledger record count = %d, want %d", len(revocationsAfter), len(revocationsBefore)+1)
+	}
+	ledgerRecord := revocationsAfter[len(revocationsAfter)-1]
+	if ledgerRecord.UserID != s.userID || ledgerRecord.LedgerIndex != expectedLedgerIndex ||
+		ledgerRecord.LedgerHash != revocation.LedgerHash {
+		s.fail("ledger record = %+v, want user %s index %d hash %s",
+			ledgerRecord, s.userID.String(), expectedLedgerIndex, revocation.LedgerHash)
+	}
+	foundKeyID := false
+	for _, keyID := range ledgerRecord.KeyIDs {
+		if keyID == keySnap.keyID.String() {
+			foundKeyID = true
+			break
+		}
+	}
+	if !foundKeyID {
+		s.fail("ledger record key_ids = %v, want %s", ledgerRecord.KeyIDs, keySnap.keyID.String())
+	}
+
+	duplicateRevoke := s.do(http.MethodPost,
+		env.keysServer.URL+"/internal/v1/users/"+s.userID.String()+"/revoke", nil,
+		map[string]any{"request_id": testutil.MustUUID(s.t).String(), "epoch": 2})
+	s.expectStatus(duplicateRevoke, http.StatusOK, "duplicate key revoke")
+	var duplicateRevokeBody revokeResponse
+	s.decode(duplicateRevoke, "duplicate key revoke", &duplicateRevokeBody)
+	if !duplicateRevokeBody.Revoked || duplicateRevokeBody.LedgerIndex != revocation.LedgerIndex ||
+		duplicateRevokeBody.LedgerHash != revocation.LedgerHash ||
+		!duplicateRevokeBody.RevokedAt.Equal(revocation.RevokedAt.UTC()) {
+		s.fail("duplicate key revoke = %+v, want original revocation %+v", duplicateRevokeBody, revocation)
+	}
+	foundKeyID = false
+	for _, keyID := range duplicateRevokeBody.KeyIDs {
+		if keyID == keySnap.keyID.String() {
+			foundKeyID = true
+			break
+		}
+	}
+	if !foundKeyID {
+		s.fail("duplicate key revoke key_ids = %v, want %s", duplicateRevokeBody.KeyIDs, keySnap.keyID.String())
+	}
+	revocationsAfterDuplicate, err := env.ledger.Revocations()
+	if err != nil {
+		s.fail("read ledger after duplicate revoke: %v", err)
+	}
+	if len(revocationsAfterDuplicate) != len(revocationsAfter) {
+		s.fail("duplicate revoke appended ledger record: %d -> %d",
+			len(revocationsAfter), len(revocationsAfterDuplicate))
+	}
+	var liveKeys int64
+	if err := env.keysPool.QueryRow(s.ctx, `
+		SELECT count(*) FROM user_keys WHERE user_id = $1
+	`, s.userID).Scan(&liveKeys); err != nil {
+		s.fail("count live keys after revoke: %v", err)
+	}
+	if liveKeys != 0 {
+		s.fail("live keys after revoke = %d, want 0", liveKeys)
+	}
+	s.assertKeysHTTPRevoked(env.keysServer.URL, "revoked keys")
+	s.assertKeysServiceRevoked(env.keysSvc, keySnap, "revoked keys")
+	s.assertBackupRevoked(backup.NewHTTPClient(env.keysServer.URL, env.client), "revoked backup")
+
+	// Step 9: verify_and_sign, stored evidence, and completion status.
+	s.runOrchStep("verify_and_sign")
+	status := s.fetchDeletionStatus(requestID)
+	wantAttempts := []int{1, 1, 1, 1, 1, 1, 1, 1, 1}
+	if leaseCrash {
+		wantAttempts[0] = 2
+	}
+	if keyCrash {
+		wantAttempts[7] = 2
+	}
+	s.verifyCompletedStatus(status, requestID, wantAttempts)
+
+	completedReplay := s.do(http.MethodPost, env.orchServer.URL+"/v1/deletion-requests",
+		map[string]string{"Idempotency-Key": idempotencyKey},
+		map[string]string{"user_id": s.userID.String()})
+	s.expectStatus(completedReplay, http.StatusAccepted, "completed deletion request replay")
+	var completedReplayBody struct {
+		RequestID pgtype.UUID `json:"request_id"`
+		Status    string      `json:"status"`
+	}
+	s.decode(completedReplay, "completed deletion request replay", &completedReplayBody)
+	if completedReplayBody.RequestID != requestID || completedReplayBody.Status != "completed" {
+		s.fail("completed replay = %+v, want %s completed", completedReplayBody, requestID.String())
+	}
+
+	s.verifyEvidence(requestID, int64(orderCount), revocation)
+	s.verifyFinalState(requestID)
+	if keyDBRestore {
+		s.simulateKeyDBRestore(keySnap, revocation)
+	}
+	if stalePost {
+		s.verifyStalePostEvictDelivery()
+	}
 }
 
 func (s *correctnessScenario) createOrder(spec orderSpec) pgtype.UUID {
