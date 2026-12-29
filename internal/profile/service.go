@@ -39,6 +39,22 @@ type hooks struct {
 	afterProfileWrite func(ctx context.Context, userID pgtype.UUID)
 }
 
+// Hooks exposes test-only deterministic callbacks. Production wiring leaves
+// them nil; they are never exposed over HTTP.
+type Hooks struct {
+	AfterProfileWrite func(ctx context.Context, userID pgtype.UUID)
+}
+
+// Option customizes a Service at construction time.
+type Option func(*Service)
+
+// WithHooks installs test-only callbacks for deterministic barriers.
+func WithHooks(h Hooks) Option {
+	return func(s *Service) {
+		s.hooks = hooks{afterProfileWrite: h.AfterProfileWrite}
+	}
+}
+
 // Service owns Profile's database operations.
 type Service struct {
 	pool   *pgxpool.Pool
@@ -46,11 +62,15 @@ type Service struct {
 	hooks  hooks
 }
 
-func NewService(pool *pgxpool.Pool, logger *slog.Logger) *Service {
+func NewService(pool *pgxpool.Pool, logger *slog.Logger, opts ...Option) *Service {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Service{pool: pool, logger: logger}
+	s := &Service{pool: pool, logger: logger}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
 }
 
 func (s *Service) begin(ctx context.Context) (pgx.Tx, error) {

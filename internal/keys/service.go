@@ -44,8 +44,27 @@ type hooks struct {
 	beforeKeyDelete    func(ctx context.Context, userID pgtype.UUID) error
 }
 
+// Hooks exposes test-only deterministic callbacks. Production wiring leaves
+// them nil; they are never exposed over HTTP.
+type Hooks struct {
+	BeforeLedgerAppend func(ctx context.Context, userID pgtype.UUID)
+	AfterLedgerAppend  func(ctx context.Context, userID pgtype.UUID)
+	BeforeKeyDelete    func(ctx context.Context, userID pgtype.UUID) error
+}
+
 // Option customizes a Service at construction time.
 type Option func(*Service)
+
+// WithHooks installs test-only callbacks for deterministic barriers.
+func WithHooks(h Hooks) Option {
+	return func(s *Service) {
+		s.hooks = hooks{
+			beforeLedgerAppend: h.BeforeLedgerAppend,
+			afterLedgerAppend:  h.AfterLedgerAppend,
+			beforeKeyDelete:    h.BeforeKeyDelete,
+		}
+	}
+}
 
 // WithClock injects a controlled clock for deterministic tests.
 func WithClock(now func() time.Time) Option {

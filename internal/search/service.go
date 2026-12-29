@@ -74,8 +74,29 @@ type Service struct {
 	now    func() time.Time
 }
 
+// Hooks exposes test-only deterministic callbacks. Production wiring leaves
+// them nil; they are never exposed over HTTP.
+type Hooks struct {
+	AfterDocumentWrite  func(ctx context.Context, userID pgtype.UUID)
+	BeforeIndexApply    func(ctx context.Context, event OutboxEvent)
+	AfterIndexFenceLock func(ctx context.Context, userID pgtype.UUID)
+	AfterIndexApply     func(ctx context.Context, event OutboxEvent) error
+}
+
 // Option customizes a Service at construction time.
 type Option func(*Service)
+
+// WithHooks installs test-only callbacks for deterministic barriers.
+func WithHooks(h Hooks) Option {
+	return func(s *Service) {
+		s.hooks = hooks{
+			afterDocumentWrite:  h.AfterDocumentWrite,
+			beforeIndexApply:    h.BeforeIndexApply,
+			afterIndexFenceLock: h.AfterIndexFenceLock,
+			afterIndexApply:     h.AfterIndexApply,
+		}
+	}
+}
 
 // WithClock injects a controlled clock for deterministic tests and worker
 // outbox scheduling. Production callers leave it unset.
@@ -207,10 +228,10 @@ func (s *Service) Erase(ctx context.Context, userID pgtype.UUID, epoch int64) (i
 	deleted := tag.RowsAffected()
 
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO outbox (user_id, doc_id, op, epoch)
-		VALUES ($1, NULL, 'evict', $2)
+		INSERT INTO outbox (user_id, doc_id, op, epoch, created_at)
+		VALUES ($1, NULL, 'evict', $2, $3)
 		ON CONFLICT (user_id, epoch) WHERE op = 'evict' DO NOTHING
-	`, userID, epoch); err != nil {
+	`, userID, epoch, s.now()); err != nil {
 		return 0, fmt.Errorf("enqueue evict event: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
