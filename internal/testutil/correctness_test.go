@@ -3,6 +3,7 @@
 package testutil_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"math/rand"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -20,6 +22,11 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/arnavsx3/luthen/internal/api"
+	"github.com/arnavsx3/luthen/internal/backup"
+	"github.com/arnavsx3/luthen/internal/evidence"
+	"github.com/arnavsx3/luthen/internal/keys"
+	"github.com/arnavsx3/luthen/internal/search"
+	"github.com/arnavsx3/luthen/internal/testutil"
 )
 
 var (
@@ -596,4 +603,476 @@ type revocationStatusResponse struct {
 	RevokedAt   *time.Time  `json:"revoked_at"`
 	LedgerIndex int64       `json:"ledger_index"`
 	LedgerHash  string      `json:"ledger_hash"`
+}
+
+func (s *correctnessScenario) getRevocationStatus() revocationStatusResponse {
+	s.t.Helper()
+	res := s.do(http.MethodGet,
+		s.env.keysServer.URL+"/internal/v1/users/"+s.userID.String()+"/revocation", nil, nil)
+	s.expectStatus(res, http.StatusOK, "key revocation status")
+	var body revocationStatusResponse
+	s.decode(res, "key revocation status", &body)
+	return body
+}
+
+func (s *correctnessScenario) assertKeysHTTPRevoked(baseURL, label string) {
+	s.t.Helper()
+	create := s.do(http.MethodPost, baseURL+"/internal/v1/keys/get-or-create", nil,
+		map[string]string{"user_id": s.userID.String()})
+	s.expectError(create, http.StatusForbidden, "user_revoked", label+" get-or-create")
+	unwrap := s.do(http.MethodPost, baseURL+"/internal/v1/keys/unwrap", nil,
+		map[string]string{"user_id": s.userID.String(), "key_id": s.keySnap.keyID.String()})
+	s.expectError(unwrap, http.StatusForbidden, "user_revoked", label+" unwrap")
+}
+
+func (s *correctnessScenario) assertKeysServiceRevoked(svc *keys.Service, snap keySnapshot, label string) {
+	s.t.Helper()
+	if _, err := svc.GetOrCreateDEK(s.ctx, s.userID); !errors.Is(err, keys.ErrUserRevoked) {
+		s.fail("%s: GetOrCreateDEK error = %v, want ErrUserRevoked", label, err)
+	}
+	if _, err := svc.Unwrap(s.ctx, s.userID, snap.keyID); !errors.Is(err, keys.ErrUserRevoked) {
+		s.fail("%s: Unwrap error = %v, want ErrUserRevoked", label, err)
+	}
+	if _, err := svc.UnwrapWrapped(s.ctx, s.userID, snap.keyID, snap.wrapped); !errors.Is(err, keys.ErrUserRevoked) {
+		s.fail("%s: UnwrapWrapped error = %v, want ErrUserRevoked", label, err)
+	}
+}
+
+func (s *correctnessScenario) assertBackupRevoked(client *backup.HTTPClient, label string) {
+	s.t.Helper()
+	if !s.backupPresent {
+		return
+	}
+	if _, err := client.UnwrapDEK(s.ctx, s.userID, s.keySnap.keyID); err == nil {
+		s.fail("%s: UnwrapDEK succeeded after revocation", label)
+	} else {
+		var apiErr *backup.APIError
+		if !errors.As(err, &apiErr) || apiErr.Code != "user_revoked" || apiErr.StatusCode != http.StatusForbidden {
+			s.fail("%s: UnwrapDEK error = %v, want 403 user_revoked", label, err)
+		}
+	}
+	plaintext, err := backup.Restore(s.ctx, client, s.env.blobs, s.userID, s.keySnap.keyID, s.backupBlobID)
+	if err == nil {
+		s.fail("%s: backup Restore returned plaintext %q after revocation", label, plaintext)
+	}
+	var apiErr *backup.APIError
+	if !errors.As(err, &apiErr) || apiErr.Code != "user_revoked" {
+		s.fail("%s: backup Restore error = %v, want user_revoked", label, err)
+	}
+}
+
+type deletionStatusResponse struct {
+	RequestID         pgtype.UUID          `json:"request_id"`
+	UserID            pgtype.UUID          `json:"user_id"`
+	Status            string               `json:"status"`
+	TombstoneEpoch    *int64               `json:"tombstone_epoch"`
+	CreatedAt         time.Time            `json:"created_at"`
+	UpdatedAt         time.Time            `json:"updated_at"`
+	CompletedAt       *time.Time           `json:"completed_at"`
+	LastError         *string              `json:"last_error"`
+	Steps             []stepStatusResponse `json:"steps"`
+	EvidenceAvailable bool                 `json:"evidence_available"`
+}
+
+type stepStatusResponse struct {
+	Name      string  `json:"name"`
+	Position  int     `json:"position"`
+	Status    string  `json:"status"`
+	Attempts  int     `json:"attempts"`
+	LastError *string `json:"last_error"`
+}
+
+func (s *correctnessScenario) createDeletionRequest(idempotencyKey string) pgtype.UUID {
+	s.t.Helper()
+	res := s.do(http.MethodPost, s.env.orchServer.URL+"/v1/deletion-requests",
+		map[string]string{"Idempotency-Key": idempotencyKey},
+		map[string]string{"user_id": s.userID.String()})
+	s.expectStatus(res, http.StatusAccepted, "create deletion request")
+	var body struct {
+		RequestID pgtype.UUID `json:"request_id"`
+		Status    string      `json:"status"`
+	}
+	s.decode(res, "create deletion request", &body)
+	if !body.RequestID.Valid || body.Status != "pending" {
+		s.fail("create deletion request = %+v, want pending with request_id", body)
+	}
+	return body.RequestID
+}
+
+func (s *correctnessScenario) fetchDeletionStatus(requestID pgtype.UUID) deletionStatusResponse {
+	s.t.Helper()
+	res := s.do(http.MethodGet,
+		s.env.orchServer.URL+"/v1/deletion-requests/"+requestID.String(), nil, nil)
+	s.expectStatus(res, http.StatusOK, "fetch deletion status")
+	var body deletionStatusResponse
+	s.decode(res, "fetch deletion status", &body)
+	return body
+}
+
+var expectedStepOrder = []string{
+	"tombstone_identity",
+	"fence_profile",
+	"fence_orders",
+	"fence_search",
+	"delete_profile",
+	"anonymize_orders",
+	"evict_search",
+	"revoke_keys",
+	"verify_and_sign",
+}
+
+func (s *correctnessScenario) verifyCompletedStatus(status deletionStatusResponse, requestID pgtype.UUID, wantAttempts []int) {
+	s.t.Helper()
+	if status.RequestID != requestID || status.UserID != s.userID {
+		s.fail("completed status identity = (%s, %s), want (%s, %s)",
+			status.RequestID.String(), status.UserID.String(), requestID.String(), s.userID.String())
+	}
+	if status.Status != "completed" {
+		s.fail("completed status = %q, want completed", status.Status)
+	}
+	if status.TombstoneEpoch == nil || *status.TombstoneEpoch != 1 {
+		s.fail("completed status tombstone_epoch = %v, want 1", status.TombstoneEpoch)
+	}
+	if status.CreatedAt.IsZero() || status.UpdatedAt.IsZero() || status.CompletedAt == nil || status.CompletedAt.IsZero() {
+		s.fail("completed status timestamps incomplete: created=%s updated=%s completed=%v",
+			status.CreatedAt, status.UpdatedAt, status.CompletedAt)
+	}
+	if status.LastError != nil {
+		s.fail("completed status last_error = %q, want null", *status.LastError)
+	}
+	if !status.EvidenceAvailable {
+		s.fail("completed status evidence_available = false, want true")
+	}
+	if len(status.Steps) != len(expectedStepOrder) {
+		s.fail("completed status has %d steps, want %d", len(status.Steps), len(expectedStepOrder))
+	}
+	for i, step := range status.Steps {
+		if step.Name != expectedStepOrder[i] || step.Position != i+1 {
+			s.fail("step %d = (%q, %d), want (%q, %d)",
+				i, step.Name, step.Position, expectedStepOrder[i], i+1)
+		}
+		if step.Status != "done" {
+			s.fail("step %s status = %q, want done", step.Name, step.Status)
+		}
+		if step.Attempts != wantAttempts[i] {
+			s.fail("step %s attempts = %d, want %d", step.Name, step.Attempts, wantAttempts[i])
+		}
+		if step.LastError != nil {
+			s.fail("step %s last_error = %q, want null", step.Name, *step.LastError)
+		}
+	}
+}
+
+func (s *correctnessScenario) verifyEvidence(requestID pgtype.UUID, wantRetained int64, revocation revocationStatusResponse) {
+	s.t.Helper()
+	res := s.do(http.MethodGet,
+		s.env.orchServer.URL+"/v1/deletion-requests/"+requestID.String()+"/evidence", nil, nil)
+	s.expectStatus(res, http.StatusOK, "fetch evidence report")
+	raw := res.Body
+	if len(raw) == 0 {
+		s.fail("evidence report is empty")
+	}
+	envelope, payload, err := evidence.VerifyEnvelope(raw, s.env.trusted, s.env.manifest)
+	if err != nil {
+		s.fail("VerifyEnvelope: %v; raw=%s", err, raw)
+	}
+	_, payloadBytes, signature, err := evidence.DecodeEnvelope(raw)
+	if err != nil {
+		s.fail("DecodeEnvelope: %v", err)
+	}
+	if payload.SchemaVersion != evidence.SchemaVersion ||
+		payload.RequestID != requestID.String() ||
+		payload.SubjectRef != evidence.SubjectRef(s.env.pepper, s.userID.String()) ||
+		payload.TombstoneEpoch != 1 ||
+		payload.VerifierKeyID != s.env.trusted.KeyID ||
+		payload.PolicyManifestHash != s.env.manifest.Hash {
+		s.fail("evidence payload identity/epoch/subject/manifest mismatch: %+v", payload)
+	}
+	if _, err := time.Parse(time.RFC3339Nano, payload.VerifiedAt); err != nil {
+		s.fail("evidence verified_at %q: %v", payload.VerifiedAt, err)
+	}
+	if !slices.Equal(payload.RegisteredServices, s.env.manifest.RegisteredServices) {
+		s.fail("evidence registered_services = %v, want %v", payload.RegisteredServices, s.env.manifest.RegisteredServices)
+	}
+	if !slices.Equal(payload.Limitations, evidence.DefaultLimitations()) {
+		s.fail("evidence limitations = %v, want %v", payload.Limitations, evidence.DefaultLimitations())
+	}
+	if len(payload.Services) != 3 {
+		s.fail("evidence services = %+v, want 3 entries", payload.Services)
+	}
+	for _, svc := range payload.Services {
+		if svc.ResidualPII != 0 {
+			s.fail("evidence service %s residual_pii = %d, want 0", svc.Name, svc.ResidualPII)
+		}
+		if _, err := time.Parse(time.RFC3339Nano, svc.CheckedAt); err != nil {
+			s.fail("evidence service %s checked_at %q: %v", svc.Name, svc.CheckedAt, err)
+		}
+		switch svc.Name {
+		case "profile":
+			if svc.RetainedRecords != nil || svc.BrokenReferences != nil ||
+				svc.OutboxPending != nil || svc.IndexLagMS != nil {
+				s.fail("evidence profile has unexpected optional fields: %+v", svc)
+			}
+		case "orders":
+			if svc.RetainedRecords == nil || *svc.RetainedRecords != wantRetained {
+				s.fail("evidence orders retained_records = %v, want %d", svc.RetainedRecords, wantRetained)
+			}
+			if svc.BrokenReferences == nil || *svc.BrokenReferences != 0 {
+				s.fail("evidence orders broken_references = %v, want 0", svc.BrokenReferences)
+			}
+			if svc.OutboxPending != nil || svc.IndexLagMS != nil {
+				s.fail("evidence orders has search-only fields: %+v", svc)
+			}
+		case "search":
+			if svc.OutboxPending == nil || *svc.OutboxPending != 0 {
+				s.fail("evidence search outbox_pending = %v, want 0", svc.OutboxPending)
+			}
+			if svc.IndexLagMS == nil || *svc.IndexLagMS < 0 {
+				s.fail("evidence search index_lag_ms = %v, want >= 0", svc.IndexLagMS)
+			}
+			if svc.RetainedRecords != nil || svc.BrokenReferences != nil {
+				s.fail("evidence search has orders-only fields: %+v", svc)
+			}
+		default:
+			s.fail("evidence has unexpected service %q", svc.Name)
+		}
+	}
+	if !payload.KeyRevocation.Revoked ||
+		payload.KeyRevocation.LedgerIndex != revocation.LedgerIndex ||
+		payload.KeyRevocation.LedgerHash != revocation.LedgerHash ||
+		revocation.RevokedAt == nil ||
+		payload.KeyRevocation.RevokedAt != evidence.FormatTime(*revocation.RevokedAt) {
+		s.fail("evidence key_revocation = %+v, want %+v", payload.KeyRevocation, revocation)
+	}
+	if envelope.KeyID != s.env.trusted.KeyID || len(signature) == 0 {
+		s.fail("evidence envelope key_id/signature invalid: %+v", envelope)
+	}
+
+	// Raw report bytes and decoded payload bytes must not leak the raw user ID
+	// or any seeded PII value.
+	lowerRaw := bytes.ToLower(raw)
+	lowerPayload := bytes.ToLower(payloadBytes)
+	userIDLower := strings.ToLower(s.userID.String())
+	if bytes.Contains(lowerRaw, []byte(userIDLower)) || bytes.Contains(lowerPayload, []byte(userIDLower)) {
+		s.fail("evidence report contains raw user ID %s", s.userID.String())
+	}
+	for _, value := range s.pii {
+		if value == "" {
+			continue
+		}
+		if bytes.Contains(raw, []byte(value)) || bytes.Contains(payloadBytes, []byte(value)) {
+			s.fail("evidence report contains seeded PII %q", value)
+		}
+	}
+
+	// Tampered payload, signature, and key_id must all fail offline verification.
+	for _, tamper := range []struct {
+		name  string
+		apply func(*evidence.Envelope)
+	}{
+		{"payload", func(e *evidence.Envelope) {
+			b := []byte(e.PayloadB64)
+			flipBase64Byte(b)
+			e.PayloadB64 = string(b)
+		}},
+		{"signature", func(e *evidence.Envelope) {
+			b := []byte(e.SignatureB64)
+			flipBase64Byte(b)
+			e.SignatureB64 = string(b)
+		}},
+		{"key_id", func(e *evidence.Envelope) { e.KeyID = "verifier-tampered" }},
+	} {
+		tampered := envelope
+		tamper.apply(&tampered)
+		encoded, err := json.Marshal(tampered)
+		if err != nil {
+			s.fail("encode tampered %s envelope: %v", tamper.name, err)
+		}
+		if _, _, err := evidence.VerifyEnvelope(encoded, s.env.trusted, s.env.manifest); err == nil {
+			s.fail("VerifyEnvelope accepted tampered %s envelope", tamper.name)
+		}
+	}
+}
+
+func flipBase64Byte(data []byte) {
+	if len(data) == 0 {
+		return
+	}
+	// Change a non-padding character but keep the length so decoding still
+	// succeeds; verification must then fail on bytes, not parse errors.
+	for i := range data {
+		if data[i] == '=' {
+			continue
+		}
+		if data[i] == 'A' {
+			data[i] = 'B'
+		} else {
+			data[i] = 'A'
+		}
+		return
+	}
+}
+
+func (s *correctnessScenario) verifyFinalState(requestID pgtype.UUID) {
+	s.t.Helper()
+	var fenceStatus string
+	var fenceEpoch int64
+	if err := s.env.identityPool.QueryRow(s.ctx, `
+		SELECT status, epoch FROM user_fence WHERE user_id = $1
+	`, s.userID).Scan(&fenceStatus, &fenceEpoch); err != nil {
+		s.fail("read identity fence: %v", err)
+	}
+	if fenceStatus != "fenced" || fenceEpoch != 1 {
+		s.fail("identity fence = (%q, %d), want (fenced, 1)", fenceStatus, fenceEpoch)
+	}
+	var tombstoneRequest pgtype.UUID
+	var tombstoneEpoch int64
+	if err := s.env.identityPool.QueryRow(s.ctx, `
+		SELECT request_id, epoch FROM tombstones WHERE user_id = $1
+	`, s.userID).Scan(&tombstoneRequest, &tombstoneEpoch); err != nil {
+		s.fail("read identity tombstone: %v", err)
+	}
+	if tombstoneRequest != requestID || tombstoneEpoch != 1 {
+		s.fail("identity tombstone = (%s, %d), want (%s, 1)",
+			tombstoneRequest.String(), tombstoneEpoch, requestID.String())
+	}
+	var activeSessions int64
+	if err := s.env.identityPool.QueryRow(s.ctx, `
+		SELECT count(*) FROM sessions WHERE user_id = $1 AND revoked_at IS NULL
+	`, s.userID).Scan(&activeSessions); err != nil {
+		s.fail("count active identity sessions: %v", err)
+	}
+	if activeSessions != 0 {
+		s.fail("active identity sessions after tombstone = %d, want 0", activeSessions)
+	}
+
+	var profileRows int64
+	if err := s.env.profilePool.QueryRow(s.ctx, `
+		SELECT count(*) FROM profiles WHERE user_id = $1
+	`, s.userID).Scan(&profileRows); err != nil {
+		s.fail("count final profiles: %v", err)
+	}
+	if profileRows != 0 {
+		s.fail("final profiles = %d, want 0", profileRows)
+	}
+	var profileFenceStatus string
+	var profileFenceEpoch int64
+	if err := s.env.profilePool.QueryRow(s.ctx, `
+		SELECT status, epoch FROM user_fence WHERE user_id = $1
+	`, s.userID).Scan(&profileFenceStatus, &profileFenceEpoch); err != nil {
+		s.fail("read profile fence: %v", err)
+	}
+	if profileFenceStatus != "fenced" || profileFenceEpoch != 1 {
+		s.fail("profile fence = (%q, %d), want (fenced, 1)", profileFenceStatus, profileFenceEpoch)
+	}
+
+	s.checkOrdersAnonymized("final state")
+	s.checkOrdersAttestation(len(s.expectedOrders))
+	s.verifySearchConverged("final state")
+	s.checkSearchAttestation()
+
+	var liveKeys int64
+	if err := s.env.keysPool.QueryRow(s.ctx, `
+		SELECT count(*) FROM user_keys WHERE user_id = $1
+	`, s.userID).Scan(&liveKeys); err != nil {
+		s.fail("count final live keys: %v", err)
+	}
+	if liveKeys != 0 {
+		s.fail("final live keys = %d, want 0", liveKeys)
+	}
+	s.assertKeysHTTPRevoked(s.env.keysServer.URL, "final keys")
+	s.assertKeysServiceRevoked(s.env.keysSvc, s.keySnap, "final keys")
+	s.assertBackupRevoked(backup.NewHTTPClient(s.env.keysServer.URL, s.env.client), "final backup")
+}
+
+func (s *correctnessScenario) simulateKeyDBRestore(snap keySnapshot, revocation revocationStatusResponse) {
+	s.t.Helper()
+	if _, err := s.env.keysPool.Exec(s.ctx, `
+		INSERT INTO user_keys (user_id, key_id, wrapped_dek, created_at)
+		VALUES ($1, $2, $3, $4)
+	`, s.userID, snap.keyID, snap.wrapped, snap.createdAt); err != nil {
+		s.fail("simulate key DB restore: insert resurrected key: %v", err)
+	}
+	var liveKeys int64
+	if err := s.env.keysPool.QueryRow(s.ctx, `
+		SELECT count(*) FROM user_keys WHERE user_id = $1
+	`, s.userID).Scan(&liveKeys); err != nil {
+		s.fail("count resurrected keys: %v", err)
+	}
+	if liveKeys != 1 {
+		s.fail("resurrected live keys = %d, want 1", liveKeys)
+	}
+
+	// The ledger is the durable source of truth: even with a restored key row,
+	// the running service must deny every key operation.
+	s.assertKeysHTTPRevoked(s.env.keysServer.URL, "restored key DB")
+	s.assertKeysServiceRevoked(s.env.keysSvc, snap, "restored key DB")
+	s.assertBackupRevoked(backup.NewHTTPClient(s.env.keysServer.URL, s.env.client), "restored key DB backup")
+	status := s.getRevocationStatus()
+	if !status.Revoked || status.LedgerIndex != revocation.LedgerIndex || status.LedgerHash != revocation.LedgerHash {
+		s.fail("revocation status after key DB restore = %+v, want %+v", status, revocation)
+	}
+
+	// Restart recovery: a fresh service over the same ledger reconciles the
+	// resurrected live row away without touching the append-only ledger.
+	freshLedger, err := keys.OpenLedger(s.env.ledgerPath)
+	if err != nil {
+		s.fail("open ledger for restore reconciliation: %v", err)
+	}
+	freshSvc, err := keys.NewService(s.env.keysPool, freshLedger, s.env.kek, testutil.DiscardLogger(),
+		keys.WithClock(s.env.clock.Now))
+	if err != nil {
+		_ = freshLedger.Close()
+		s.fail("new keys service for restore reconciliation: %v", err)
+	}
+	if err := freshSvc.Reconcile(s.ctx); err != nil {
+		_ = freshLedger.Close()
+		s.fail("reconcile restored key DB: %v", err)
+	}
+	if err := freshLedger.Close(); err != nil {
+		s.fail("close reconciliation ledger: %v", err)
+	}
+	if err := keys.ValidateLedgerFile(s.env.ledgerPath); err != nil {
+		s.fail("ledger validation after reconciliation: %v", err)
+	}
+	if err := s.env.keysPool.QueryRow(s.ctx, `
+		SELECT count(*) FROM user_keys WHERE user_id = $1
+	`, s.userID).Scan(&liveKeys); err != nil {
+		s.fail("count keys after reconciliation: %v", err)
+	}
+	if liveKeys != 0 {
+		s.fail("live keys after restore reconciliation = %d, want 0", liveKeys)
+	}
+	s.assertKeysServiceRevoked(s.env.keysSvc, snap, "reconciled restored key DB")
+	s.assertKeysHTTPRevoked(s.env.keysServer.URL, "reconciled restored key DB")
+	s.assertBackupRevoked(backup.NewHTTPClient(s.env.keysServer.URL, s.env.client), "reconciled restored key DB backup")
+}
+
+func (s *correctnessScenario) verifyStalePostEvictDelivery() {
+	s.t.Helper()
+	staleDocID := testutil.MustUUID(s.t)
+	title := "Stale Post Evict Title " + s.token[:8]
+	body := "Stale Post Evict Body " + s.token[:8]
+	applied, err := s.env.searchSvc.ApplyUpsert(s.ctx, search.IndexUpsertInput{
+		UserID:    s.userID,
+		DocID:     staleDocID,
+		Title:     title,
+		Body:      body,
+		Version:   1,
+		UpdatedAt: s.env.clock.Now(),
+		Epoch:     0,
+	})
+	if err != nil {
+		s.fail("ApplyUpsert stale post-evict event: %v", err)
+	}
+	if applied {
+		s.fail("ApplyUpsert stale post-evict event applied=true, want dropped")
+	}
+	if derived := s.countSearchIndexDocs(); derived != 0 {
+		s.fail("derived docs after stale post-evict upsert = %d, want 0", derived)
+	}
+	status, epoch := s.readDerivedFence()
+	if status != "fenced" || epoch != 1 {
+		s.fail("derived fence after stale post-evict upsert = (%q, %d), want (fenced, 1)", status, epoch)
+	}
 }
