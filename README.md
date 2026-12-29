@@ -1,19 +1,13 @@
 # Luthen
 
-> **Erase the data. Keep the proof.**
-
-![Go 1.27](https://img.shields.io/badge/Go-1.27-00ADD8?style=flat-square&logo=go&logoColor=white)
-![Postgres 17](https://img.shields.io/badge/Postgres-17-4169E1?style=flat-square&logo=postgresql&logoColor=white)
-![Docker Compose](https://img.shields.io/badge/Docker-Compose-2496ED?style=flat-square&logo=docker&logoColor=white)
-![v1 complete](https://img.shields.io/badge/v1-complete-2ea043?style=flat-square)
-![correctness](https://img.shields.io/badge/correctness-1000%2F1000%20scenarios-8957e5?style=flat-square)
+![Go 1.27](https://img.shields.io/badge/Go-1.27-00ADD8?style=for-the-badge&logo=go&logoColor=white)
+![PostgreSQL 17](https://img.shields.io/badge/PostgreSQL-17-4169E1?style=for-the-badge&logo=postgresql&logoColor=white)
+![Docker Compose](https://img.shields.io/badge/Docker-Compose-2496ED?style=for-the-badge&logo=docker&logoColor=white)
+![Status](https://img.shields.io/badge/Status-v1_complete-2ea043?style=for-the-badge&logo=github&logoColor=white)
 
 Luthen is a distributed data-deletion orchestrator. One request deletes or anonymizes a
 user across heterogeneous services, fences live writes, revokes backup keys, and produces
 signed evidence that the deletion happened.
-
-Named after Luthen Rael from *Andor* — a spymaster who erases identities and keeps the
-receipts.
 
 **Status:** v1 complete. Seven services, a durable nine-step deletion saga, signed evidence,
 offline verification, a one-command demo, and a deterministic correctness harness.
