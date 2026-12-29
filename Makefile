@@ -71,8 +71,7 @@ correctness:
 	go test -count=1 -p 1 -tags=correctness ./internal/testutil -run '^TestCorrectnessHarness$$' -timeout 30m -v
 
 demo:
-	@echo "demo: not implemented until M7" >&2
-	@exit 1
+	./scripts/demo.sh
 
 fmt:
 	gofmt -w .
