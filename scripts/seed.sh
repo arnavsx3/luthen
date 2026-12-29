@@ -8,11 +8,17 @@ if ! docker compose ps --status running --services | grep -qx postgres; then
   exit 1
 fi
 
-DEMO_USER_ID="11111111-1111-4111-8111-111111111111"
-ORDER_1_ID="22222222-2222-4222-8222-222222222221"
-ORDER_2_ID="22222222-2222-4222-8222-222222222222"
-DOC_1_ID="33333333-3333-4333-8333-333333333331"
-DOC_2_ID="33333333-3333-4333-8333-333333333332"
+DEMO_USER_ID="${DEMO_USER_ID:-11111111-1111-4111-8111-111111111111}"
+ORDER_1_ID="${ORDER_1_ID:-22222222-2222-4222-8222-222222222221}"
+ORDER_2_ID="${ORDER_2_ID:-22222222-2222-4222-8222-222222222222}"
+DOC_1_ID="${DOC_1_ID:-33333333-3333-4333-8333-333333333331}"
+DOC_2_ID="${DOC_2_ID:-33333333-3333-4333-8333-333333333332}"
+for uuid in "$DEMO_USER_ID" "$ORDER_1_ID" "$ORDER_2_ID" "$DOC_1_ID" "$DOC_2_ID"; do
+  if ! [[ "$uuid" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+    echo "seed: fixture IDs must be lowercase UUIDs" >&2
+    exit 2
+  fi
+done
 
 run_sql() {
   local db="$1"
@@ -112,12 +118,15 @@ COMMIT;
 SQL
 
 # Search index: active derived fence and matching derived documents.
+# Upserts keep the reset deterministic even if the running worker applies a
+# seeded outbox upsert for this user between the source and index statements.
 run_sql search_index <<SQL
 BEGIN;
 DELETE FROM documents WHERE user_id = '${DEMO_USER_ID}';
-DELETE FROM derived_user_fence WHERE user_id = '${DEMO_USER_ID}';
 INSERT INTO derived_user_fence (user_id, epoch, status)
-VALUES ('${DEMO_USER_ID}', 0, 'active');
+VALUES ('${DEMO_USER_ID}', 0, 'active')
+ON CONFLICT (user_id) DO UPDATE
+SET epoch = EXCLUDED.epoch, status = EXCLUDED.status, fenced_at = NULL;
 INSERT INTO documents (user_id, doc_id, title, body, version, updated_at)
 VALUES
   (
@@ -131,7 +140,12 @@ VALUES
     'Synthetic demo note two',
     'Synthetic search document two for the Luthen demo user.',
     1, '2026-01-05T00:00:00Z'
-  );
+  )
+ON CONFLICT (user_id, doc_id) DO UPDATE
+SET title = EXCLUDED.title,
+    body = EXCLUDED.body,
+    version = EXCLUDED.version,
+    updated_at = EXCLUDED.updated_at;
 COMMIT;
 SQL
 
