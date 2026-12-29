@@ -33,10 +33,11 @@ trap cleanup EXIT
 
 # Stop the key service before replacing its database so the restored rows are
 # reconciled against the untouched revocation ledger on startup.
-docker compose stop keys >/dev/null
+docker compose --progress quiet stop keys >/dev/null
 KEYS_STOPPED=1
 
 docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U postgres -d keys \
+  -c 'SET client_min_messages TO WARNING' \
   -c 'DROP SCHEMA public CASCADE' \
   -c 'CREATE SCHEMA public AUTHORIZATION keys_app' \
   -c 'GRANT USAGE, CREATE ON SCHEMA public TO keys_app' >/dev/null
@@ -48,6 +49,6 @@ docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U postgres -d keys \
 } | docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U postgres -d keys >/dev/null
 
 # Restarting keys runs startup reconciliation against the intact ledger.
-docker compose up -d --no-deps keys >/dev/null
+docker compose --progress quiet up -d --no-deps keys >/dev/null
 KEYS_STOPPED=0
 echo "restore-keydb: restored keys database from ${DUMP}; ledger volume untouched"
